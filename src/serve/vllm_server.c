@@ -5917,7 +5917,7 @@ static void handle_ask(VLLMServerCtx *ctx, const VHttpRequest *req,
 
 /* Defined in vllm_admin.c (web management surface under /admin). */
 void vllm_admin_route(VLLMServerCtx *ctx, const VHttpRequest *req,
-                      VHttpResponse *resp);
+                      VHttpResponse *resp, VHttpConn *conn);
 
 /* Defined in vllm_admin.c: 审查台独立页（/review），与 /admin/ 分离。 */
 void vllm_review_page(VHttpResponse *resp);
@@ -6008,7 +6008,7 @@ static void server_handler(const VHttpRequest *req, VHttpResponse *resp,
                strcmp(req->path, "/v1/ask") == 0) {
         handle_ask(ctx, req, resp);
     } else if (strncmp(req->path, "/admin", 6) == 0) {
-        vllm_admin_route(ctx, req, resp);
+        vllm_admin_route(ctx, req, resp, conn);
     } else if (strcmp(req->path, "/review") == 0 ||
                strcmp(req->path, "/review/") == 0) {
         /* 审查台：独立页面（数据仍走同源的 /admin/api/*，单一管理面 API）。 */

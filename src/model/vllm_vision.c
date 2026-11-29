@@ -681,20 +681,12 @@ static void vvis_vit_attn_block(void *ctx_, int pb) {
     }
 }
 
-/* Domain 2b: residual add after the attention projection (patch-parallel). */
-static void vvis_vit_add1(void *ctx_, int p) {
+static void vvis_vit_add1_ln2(void *ctx_, int p) {
     vvis_vit_ctx *c = (vvis_vit_ctx *)ctx_;
     float *xp = c->x + (size_t)p * c->vh;
-    const float *mp = c->mlp_buf + (size_t)p * c->vh;
+    float *mp = c->mlp_buf + (size_t)p * c->vh;
     for (int i = 0; i < c->vh; i++) xp[i] += mp[i];
-}
-
-/* Domain 2c: LN2 -> mlp_buf (patch-parallel). */
-static void vvis_vit_ln2(void *ctx_, int p) {
-    vvis_vit_ctx *c = (vvis_vit_ctx *)ctx_;
-    layer_norm_f32(c->mlp_buf + (size_t)p * c->vh,
-                   c->x + (size_t)p * c->vh,
-                   c->norm2_w, c->norm2_b, c->vh, c->cfg->norm_eps);
+    layer_norm_f32(mp, xp, c->norm2_w, c->norm2_b, c->vh, c->cfg->norm_eps);
 }
 
 /* Domain 2d: GELU on fc1_buf, zero the pad tail (patch-parallel). */
@@ -777,16 +769,21 @@ static void vit_block_forward(STVisionState *vis, int layer_idx, int n_patches) 
     st_q8_matvec_batch(mlp_buf, q8_proj,
                        vis->w.attn_proj_bias + (size_t)layer_idx * vh,
                        attn_buf, n_patches, vh, vh);
-    vllm_tp_parfor(0, n_patches, vvis_vit_add1, &vc);
-    vllm_tp_parfor(0, n_patches, vvis_vit_ln2, &vc);
+    vllm_tp_parfor(0, n_patches, vvis_vit_add1_ln2, &vc);
     if (vis_dbg)
         fprintf(stderr, "[VIS]   l%d d2a     %.3fs\n", layer_idx, st_now_sec() - t0);
+    double fc1_start = vis_dbg ? st_now_sec() : 0.0;
     st_q8_matvec_batch(fc1_buf, q8_fc1, fc1_b, mlp_buf, n_patches, vf, vh);
+    double fc1_end = vis_dbg ? st_now_sec() : 0.0;
     vllm_tp_parfor(0, n_patches, vvis_vit_gelu, &vc);
+    double gelu_end = vis_dbg ? st_now_sec() : 0.0;
     st_q8_matvec_batch(attn_buf, q8_fc2, fc2_b, fc1_buf, n_patches, vh, vf_pad);
+    double fc2_end = vis_dbg ? st_now_sec() : 0.0;
     vllm_tp_parfor(0, n_patches, vvis_vit_add2, &vc);
     if (vis_dbg) {
         double _dt = st_now_sec() - t0;
+        fprintf(stderr, "[VIS]   l%d fc1=%.6fs gelu=%.6fs fc2=%.6fs\n", layer_idx,
+                fc1_end - fc1_start, gelu_end - fc1_end, fc2_end - gelu_end);
         fprintf(stderr, "[VIS]   l%d d2b     %.3fs\n", layer_idx, _dt);
         fflush(stderr);
     }
@@ -1107,12 +1104,8 @@ typedef struct {
     float norm_eps;
 } vvis_merger_ctx;
 
-static void vvis_merger_worker(void *ctx_, int i) {
-    vvis_merger_ctx *c = (vvis_merger_ctx *)ctx_;
+static void vvis_merger_norm(float *normed, const vvis_merger_ctx *c, int i) {
     const float *inp = c->input + (size_t)i * c->in_dim;
-    float *outp = c->output + (size_t)i * c->out_dim;
-
-    float *normed = (float*)alloca((size_t)c->in_dim * sizeof(float));
     if (c->full_norm) {
         layer_norm_f32(normed, inp, c->norm_w, c->norm_b, c->in_dim, c->norm_eps);
     } else {
@@ -1122,7 +1115,66 @@ static void vvis_merger_worker(void *ctx_, int i) {
                            c->norm_w, c->norm_b, c->chunk_dim, c->norm_eps);
         }
     }
+}
 
+#if ST_HAVE_RVV && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
+#define VVIS_MERGER_TILE 8
+
+typedef struct {
+    const float *w, *x, *bias;
+    float *out;
+    int cols, out_stride, lanes, apply_gelu;
+} vvis_merger_rows;
+
+static void vvis_merger_tile_row(void *ctx, int r) {
+    vvis_merger_rows *c = (vvis_merger_rows *)ctx;
+    const float *w = c->w + (size_t)r * c->cols;
+    size_t vl = c->lanes;
+    vfloat64m2_t sum = __riscv_vfmv_v_f_f64m2(0.0, vl);
+    /* Each lane follows one token through the original column order.
+     * A product of two finite FP32 operands is exactly representable in FP64. */
+    for (int k = 0; k < c->cols; k++) {
+        vfloat32m1_t x = __riscv_vle32_v_f32m1(c->x + (size_t)k * VVIS_MERGER_TILE, vl);
+        sum = __riscv_vfwmacc_vf_f64m2(sum, w[k], x, vl);
+    }
+    vfloat32m1_t y = __riscv_vfadd_vf_f32m1(__riscv_vfncvt_f_f_w_f32m1(sum, vl), c->bias[r], vl);
+    if (c->apply_gelu) {
+        float *mid = c->out + (size_t)r * VVIS_MERGER_TILE;
+        __riscv_vse32_v_f32m1(mid, y, vl);
+        for (int t = 0; t < c->lanes; t++) mid[t] = gelu_approx(mid[t]);
+    } else {
+        __riscv_vsse32_v_f32m1(c->out + r, (ptrdiff_t)c->out_stride * sizeof(float), y, vl);
+    }
+}
+
+static int vvis_merger_tiles(vvis_merger_ctx *c) {
+    float *scratch = malloc(((size_t)c->in_dim * (VVIS_MERGER_TILE + 1) +
+                             (size_t)c->mid_dim * VVIS_MERGER_TILE) * sizeof(float));
+    if (!scratch) return 0;
+    float *packed = scratch + c->in_dim;
+    float *mid = packed + (size_t)c->in_dim * VVIS_MERGER_TILE;
+    for (int i = 0; i < c->n_tokens; i += VVIS_MERGER_TILE) {
+        int lanes = c->n_tokens - i < VVIS_MERGER_TILE ? c->n_tokens - i : VVIS_MERGER_TILE;
+        for (int t = 0; t < lanes; t++) {
+            vvis_merger_norm(scratch, c, i + t);
+            for (int k = 0; k < c->in_dim; k++) packed[(size_t)k * VVIS_MERGER_TILE + t] = scratch[k];
+        }
+        vvis_merger_rows fc1 = { c->fc1_w, packed, c->fc1_b, mid, c->in_dim, 0, lanes, 1 };
+        vvis_merger_rows fc2 = { c->fc2_w, mid, c->fc2_b, c->output + (size_t)i * c->out_dim,
+                                 c->mid_dim, c->out_dim, lanes, 0 };
+        vllm_tp_parfor(0, c->mid_dim, vvis_merger_tile_row, &fc1);
+        vllm_tp_parfor(0, c->out_dim, vvis_merger_tile_row, &fc2);
+    }
+    free(scratch);
+    return 1;
+}
+#endif
+
+static void vvis_merger_worker(void *ctx_, int i) {
+    vvis_merger_ctx *c = (vvis_merger_ctx *)ctx_;
+    float *outp = c->output + (size_t)i * c->out_dim;
+    float *normed = (float*)alloca((size_t)c->in_dim * sizeof(float));
+    vvis_merger_norm(normed, c, i);
     float *mid = (float*)alloca((size_t)c->mid_dim * sizeof(float));
     matvec_f32_bias(mid, c->fc1_w, normed, c->fc1_b, c->mid_dim, c->in_dim);
     for (int j = 0; j < c->mid_dim; j++) mid[j] = gelu_approx(mid[j]);
@@ -1141,6 +1193,12 @@ static void merger_forward(float *__restrict output,
     vvis_merger_ctx c = { output, input, n_tokens, in_dim, out_dim, chunk_dim,
                           full_norm, n_chunks, mid_dim, norm_w, norm_b,
                           fc1_w, fc1_b, fc2_w, fc2_b, norm_eps };
+#if ST_HAVE_RVV && defined(__riscv_v_elen_fp) && __riscv_v_elen_fp >= 64
+    const char *rvv = getenv("VLLM_VIS_RVV");
+    if (rvv && rvv[0] == '1' && in_dim == 4096 && mid_dim == 4096 && out_dim == 2048 &&
+        n_tokens >= VVIS_MERGER_TILE && __riscv_vsetvlmax_e32m1() >= VVIS_MERGER_TILE &&
+        vvis_merger_tiles(&c)) return;
+#endif
     vllm_tp_parfor(0, n_tokens, vvis_merger_worker, &c);
 }
 

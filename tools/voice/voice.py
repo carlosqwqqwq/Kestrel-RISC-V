@@ -11,6 +11,8 @@ import re
 import subprocess
 import sys
 import time
+import tempfile
+import unicodedata
 import threading
 import uuid
 import wave
@@ -169,6 +171,7 @@ def listen_microphone(v, device, seconds):
     v.microphone = mic
     deadline = time.monotonic() + seconds
     frames = samples = 0
+    stop = 'session_deadline'
     heartbeat = time.monotonic()
     v.emit('mic_limit', device=device, seconds=seconds, end_timestamp=time.time()+seconds,
            detail='single continuous PCM pipe; bounded queue; busy audio drained and discarded')
@@ -179,6 +182,7 @@ def listen_microphone(v, device, seconds):
             except TimeoutError:
                 break
             if not pcm:
+                stop = 'eof'
                 v.emit('capture_eof')
                 break
             frames += 1
@@ -188,6 +192,8 @@ def listen_microphone(v, device, seconds):
                        rms=energy(pcm), dropped_blocks=mic.dropped, capture_pid=mic.process.pid)
                 heartbeat = time.monotonic()+2
             v.feed(pcm)
+        if v.state == 'CAPTURING':
+            v.finish(stop)
     except Exception as exc:
         v.emit('capture_error', error=str(exc))
         raise
@@ -195,6 +201,16 @@ def listen_microphone(v, device, seconds):
         mic.close()
         v.microphone = None
         v.emit('mic_closed', dropped_blocks=mic.dropped)
+
+
+def normalize_reply(text):
+    text = unicodedata.normalize('NFKC', text).casefold()
+    return ''.join(ch for ch in text if not ch.isspace() and not unicodedata.category(ch).startswith('P'))
+
+
+def open_stream(config):
+    from streaming_asr import StreamingAsr
+    return StreamingAsr(config)
 
 
 class Voice:
@@ -210,7 +226,19 @@ class Voice:
         self.pre = collections.deque(maxlen=int(config['pre_roll_ms'] / 100))
         self.capture = bytearray()
         self.quiet = self.elapsed = self.voiced = 0
-        self.emit('ready', kws_loads=1, demo_only=config.get('demo_only', False), asr_resident=False)
+        self.stream = None
+        self.partial = ''
+        self.asr_started = 0.0
+        self.replies = {}
+        if config['mode'] == 'wake_asr' and config.get('asr_backend') == 'zipformer':
+            self.replies = {normalize_reply(k): v for k, v in config.get('reply_wavs', {}).items()}
+            self.stream = open_stream(config)
+        self.emit('ready', kws_loads=1, demo_only=config.get('demo_only', False), asr_resident=self.stream is not None)
+
+    def close(self):
+        if self.stream is not None:
+            self.stream.close()
+            self.stream = None
 
     def emit(self, event, **fields):
         print(json.dumps(dict(event=event, state=self.state, timestamp=time.time(), monotonic_s=time.monotonic(), audio_sample=self.pos,
@@ -219,6 +247,23 @@ class Voice:
     def transition(self, state):
         self.state = state
         self.emit('state')
+
+    def play_reply(self, wav, stopped):
+        """Play a fixed reply WAV; stopped is the monotonic time when ASR finished."""
+        if self.microphone is not None:
+            self.microphone.set_busy(True)
+        self.transition('FEEDBACK_BUSY')
+        playback_start = time.monotonic()
+        try:
+            result = subprocess.run(['aplay', '-q', '-D', 'default', wav],
+                                    shell=False, capture_output=True,
+                                    timeout=self.c.get('feedback_timeout_s', 3))
+            self.emit('feedback', exit_code=result.returncode, wav=wav,
+                      asr_to_playback_s=playback_start - stopped,
+                      playback_s=time.monotonic() - playback_start,
+                      error=result.stderr.decode('utf-8', 'replace')[-1024:] or None)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            self.emit('feedback', error=str(exc))
 
     def recover(self):
         self.capture.clear()
@@ -230,6 +275,25 @@ class Voice:
             self.microphone.set_busy(False)
 
     def finish(self, reason):
+        if self.stream is not None:
+            stopped = time.monotonic()
+            if self.microphone is not None:
+                self.microphone.set_busy(True)
+            self.transition('ASR_BUSY')
+            text = self.stream.finish().strip()
+            key = normalize_reply(text)
+            wake = normalize_reply(self.keyword)
+            if wake and key.startswith(wake):
+                key = key[len(wake):]
+            self.emit('asr_result', backend='zipformer', text=text, normalized_text=key,
+                      stop=reason, stop_monotonic_s=stopped, start_sample=self.start,
+                      end_sample=self.pos, seconds=stopped-self.asr_started)
+            if not key or not (self.voiced or self.partial):
+                self.emit('capture_rejected', error='empty_audio', stop=reason)
+            elif key in self.replies:
+                self.play_reply(self.replies[key], stopped)
+            self.recover()
+            return
         if self.voiced < self.c.get('min_speech_ms', 200)*16:
             self.emit('capture_rejected', error='empty_audio', stop=reason)
             self.recover()
@@ -317,8 +381,17 @@ class Voice:
             self.capture = bytearray(b''.join(self.pre))
             self.start = self.pos-len(self.capture)//2
             self.elapsed = self.quiet = self.voiced = 0
+            self.partial = ''
             self.transition('CAPTURING')
+            if self.stream is not None:
+                self.stream.start()
+                self.asr_started = time.monotonic()
+                for pre in list(self.pre):
+                    self.partial, ended = self.stream.accept(pre)
+                    if ended:
+                        break
             return
+        # CAPTURING
         self.capture.extend(pcm)
         self.elapsed += n
         if loud:
@@ -326,6 +399,13 @@ class Voice:
             self.quiet = 0
         else:
             self.quiet += n
+        if self.stream is not None:
+            text, ended = self.stream.accept(pcm)
+            if text:
+                self.partial = text
+            if ended:
+                self.finish('stream_endpoint')
+                return
         if len(self.capture)//2 >= self.c['max_capture_ms']*16:
             self.finish('max_duration')
         elif not self.voiced and self.elapsed >= self.c['speech_wait_ms']*16:
@@ -352,14 +432,32 @@ def validate(c):
     if c.get('mode') not in ('commands', 'wake_asr'):
         raise ValueError('mode must be commands or wake_asr')
     backend = c.get('asr_backend', 'audio8')
-    if backend not in ('audio8', 'paraformer'):
-        raise ValueError('asr_backend must be audio8 or paraformer')
-    paths = ('bridge', 'encoder', 'decoder', 'joiner', 'tokens', 'keywords', 'asr_cli', 'asr_model')
-    if backend == 'audio8':
-        paths += ('asr_map', 'asr_assets')
+    if backend not in ('audio8', 'paraformer', 'zipformer'):
+        raise ValueError('asr_backend must be audio8, paraformer or zipformer')
+    paths = ['bridge', 'encoder', 'decoder', 'joiner', 'tokens', 'keywords']
+    if backend == 'zipformer':
+        paths += ['zipformer_bridge', 'zipformer_encoder', 'zipformer_decoder',
+                  'zipformer_joiner', 'zipformer_tokens']
+        threads = c.get('zipformer_threads', 2)
+        if type(threads) is not int or not 1 <= threads <= 2147483647:
+            raise ValueError('zipformer_threads must be a positive 32-bit integer')
+        ep = c.get('zipformer_endpoint_s', 1.2)
+        if type(ep) not in (int, float) or not math.isfinite(ep) or ep <= 0:
+            raise ValueError('zipformer_endpoint_s must be finite and positive')
+    else:
+        paths += ['asr_cli', 'asr_model']
+        if backend == 'audio8':
+            paths += ['asr_map', 'asr_assets']
     for key in paths:
         if not isinstance(c.get(key), str) or not c[key] or '\x00' in c[key]:
             raise ValueError('invalid path: ' + key)
+    replies = c.get('reply_wavs')
+    if replies is not None:
+        if not isinstance(replies, dict):
+            raise ValueError('reply_wavs must be an object')
+        for k, v in replies.items():
+            if not isinstance(k, str) or not isinstance(v, str) or '\x00' in v or not v:
+                raise ValueError('reply_wavs must map text to non-empty WAV paths')
     if 'feedback_wav' in c and (c['mode'] != 'commands' or
             not isinstance(c['feedback_wav'], str) or not c['feedback_wav'] or '\x00' in c['feedback_wav']):
         raise ValueError('feedback_wav requires commands mode and a fixed WAV path')
@@ -368,9 +466,129 @@ def validate(c):
         raise ValueError('commands must map keywords to safe event identifiers')
 
 
+def admin_config_path(admin_config):
+    path = admin_config or os.environ.get('VLLM_ADMIN_CONFIG')
+    if not path:
+        repo = os.environ.get('VLLM_MGR_REPO')
+        managed = (Path(repo) if repo else Path(__file__).resolve().parents[2]) / 'webmgr/config.json'
+        path = managed if repo or managed.is_file() or Path(str(managed) + '.wake-asr.json').is_file() else Path('/NewVLLM/webmgr/config.json')
+    return Path(path)
+
+
+def apply_wake_config(config, admin_config):
+    if config.get('mode') != 'wake_asr':
+        return config, ''
+    path = admin_config_path(admin_config)
+    sidecar = Path(str(path) + '.wake-asr.json')
+    try:
+        service = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        if (admin_config or os.environ.get('VLLM_ADMIN_CONFIG')) and not sidecar.is_file():
+            raise
+        service = {}
+    if not isinstance(service, dict) or not isinstance(service.get('asr_wake_word', ''), str):
+        raise ValueError(f'{path}: expected a configuration object with optional string asr_wake_word')
+    word = service.get('asr_wake_word', '').strip()
+
+    zip_keys = ('zipformer_bridge', 'zipformer_encoder', 'zipformer_decoder', 'zipformer_joiner',
+                'zipformer_tokens', 'zipformer_threads', 'zipformer_endpoint_s')
+    fields = {f'asr_{key}': key for key in zip_keys}
+    fields.update(asr_listen_backend='asr_backend', asr_reply_wavs_json='reply_wavs')
+    if fields.keys() & service.keys():
+        settings = {}
+        for source, target in fields.items():
+            value = service.get(source)
+            if value is None or value == '':
+                continue
+            if target == 'reply_wavs':
+                if not isinstance(value, str):
+                    raise ValueError('asr_reply_wavs_json must be a string')
+                value = json.loads(value)
+                if not isinstance(value, dict):
+                    raise ValueError('asr_reply_wavs_json must encode an object')
+            settings[target] = value
+    else:
+        # The C writer migrates the entire sidecar on the first listener save.
+        try:
+            settings = json.loads(sidecar.read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            settings = {}
+        if not isinstance(settings, dict):
+            raise ValueError(f'{path}.wake-asr.json: expected a configuration object')
+        if settings.get('asr_backend') == 'inherit':
+            del settings['asr_backend']
+
+    result = config.copy()
+    for key in (*zip_keys, 'reply_wavs'):
+        if key in settings:
+            result[key] = settings[key]
+    if 'asr_backend' not in settings:
+        return result, word
+    backend = settings['asr_backend']
+    original = config.get('asr_backend', 'audio8')
+    result['asr_backend'] = backend
+    if backend in ('paraformer', 'audio8'):
+        switched = original != backend
+        if switched:
+            cli = config.get(backend + '_cli') or os.environ.get('KESTREL_' + backend.upper() + '_BIN')
+            if not cli or not Path(cli).is_absolute():
+                raise ValueError(f'switching to {backend} requires an absolute {backend}_cli or KESTREL_{backend.upper()}_BIN')
+            result['asr_cli'] = cli
+        fields = {'asr_model': 'vqf'}
+        if backend == 'audio8':
+            fields.update(asr_map='map', asr_assets='assets')
+        for key, suffix in fields.items():
+            name = f'asr_{backend}_{suffix}'
+            if service.get(name):
+                result[key] = service[name]
+            elif switched:
+                raise ValueError(f'switching to {backend} requires {name} in {path}')
+    return result, word
+
+
+def keyword_line(word, config):
+    if not all(unicodedata.name(ch, '').startswith('CJK UNIFIED IDEOGRAPH-') for ch in word):
+        raise ValueError('asr_wake_word must be a single Mandarin phrase in Chinese characters')
+    lines = Path(config['keywords']).read_text(encoding='utf-8').splitlines()
+    for line in lines:
+        fields = line.split()
+        if '@' + word in fields:
+            phones = [t for t in fields if not t.startswith(('@', ':', '#'))]
+            break
+    else:
+        try:
+            from pypinyin import pinyin
+            from pypinyin.contrib.tone_convert import to_finals_tone, to_initials
+        except ImportError as exc:
+            raise ValueError('custom asr_wake_word requires pypinyin (pip install pypinyin)') from exc
+        # Sherpa ppinyin splits tone-marked syllables with non-strict initials (including y/w).
+        phones = []
+        for (syllable,) in pinyin(word):
+            initial = to_initials(syllable, strict=False)
+            final = to_finals_tone(syllable, strict=False)
+            phones.extend([part for part in (initial, final) if part] or [syllable])
+        line = ' '.join([*phones, '@' + word])
+    vocab = {row.split()[0] for row in Path(config['tokens']).read_text(encoding='utf-8').splitlines() if row.strip()}
+    if not phones or any(phone not in vocab for phone in phones):
+        raise ValueError(f'asr_wake_word {word!r} cannot be encoded with {config["tokens"]}')
+    return line
+
+
+def open_kws(config, word):
+    if not word:
+        return Kws(config)
+    line = keyword_line(word, config)
+    # voice_open loads the keyword graph synchronously. Close the file before C opens it.
+    with tempfile.TemporaryDirectory(prefix='kestrel-kws-') as directory:
+        path = Path(directory) / 'keywords.txt'
+        path.write_bytes((line + '\n').encode('utf-8'))
+        return Kws(dict(config, keywords=str(path)))
+
+
 def main():
     p = argparse.ArgumentParser(description='Resident KWS + per-request ASR. File playback pauses while ASR runs; microphone continuously drains and discards busy audio. PCM16 mono 16kHz only.')
     p.add_argument('--config', required=True)
+    p.add_argument('--admin-config', help='wake_asr service config (default: VLLM_ADMIN_CONFIG or webmgr/config.json)')
     group = p.add_mutually_exclusive_group(required=True)
     group.add_argument('--wav')
     group.add_argument('--mic', help='ALSA capture device, explicit opt-in')
@@ -378,8 +596,9 @@ def main():
     p.add_argument('--output', required=True)
     args = p.parse_args()
     c = json.loads(Path(args.config).read_text(encoding='utf-8'))
+    c, word = apply_wake_config(c, args.admin_config)
     validate(c)
-    kws = Kws(c)
+    kws = open_kws(c, word)
     try:
         v = Voice(c, kws, args.output)
         if args.wav:

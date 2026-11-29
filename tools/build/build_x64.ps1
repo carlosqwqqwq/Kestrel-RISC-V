@@ -58,8 +58,10 @@ if ($Target -ne 'main') {
 $out = Join-Path $OutDir 'vllm_kestrel_x64.exe'
 
 Push-Location $root
-$linkOut = Resolve-Path -LiteralPath $OutDir -Relative
-$linkOut = Join-Path $linkOut 'vllm_kestrel_x64.exe'
+$linkOut = $out
+if ([IO.Path]::GetPathRoot($OutDir) -eq [IO.Path]::GetPathRoot($root)) {
+    $linkOut = Join-Path (Resolve-Path -LiteralPath $OutDir -Relative) 'vllm_kestrel_x64.exe'
+}
 $src = @(
   'src/main.c',
   'src/core/vllm_superpos.c','src/core/vllm_attention.c','src/core/vllm_scheduler.c',

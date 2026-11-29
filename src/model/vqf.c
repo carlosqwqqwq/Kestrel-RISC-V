@@ -216,6 +216,62 @@ static int vqf_header_normalize(const uint8_t *raw, size_t file_size,
     return -1;
 }
 
+/* Validate the entire mixed-format directory before installing mmap aliases. */
+static int vqf_q41_validate(const VQFHeader *h, const VQFTensor *dir) {
+    const VQFArch *a = &h->arch;
+    uint64_t nl = a->n_layers, d = a->dim, ff = a->ffn_dim;
+    uint64_t q = (uint64_t)a->n_heads * a->head_dim;
+    uint64_t kv = (uint64_t)a->n_kv_heads * a->head_dim;
+    if (!(h->flags & VQF_FLAG_MOE) || a->has_vision || a->shared_experts ||
+        (h->flags & (VQF_FLAG_X8 | VQF_FLAG_Q8BUF_Q4 | VQF_FLAG_G256 | VQF_FLAG_VISION)) ||
+        !a->n_experts || a->n_experts > 4096 || !a->top_k || a->top_k > 64 ||
+        a->top_k > a->n_experts || !a->moe_ffn || a->moe_ffn % 32 || d % 32 ||
+        (uint64_t)a->moe_ffn * a->n_experts != ff || ff < d || ff > INT32_MAX ||
+        !kv || q < d || q > INT32_MAX || kv > INT32_MAX || a->n_heads % a->n_kv_heads ||
+        nl > INT32_MAX || a->vocab_size > INT32_MAX || !a->max_seq_len || a->max_seq_len > INT32_MAX)
+        return 0;
+    const char *stream = getenv("VLLM_VQF_STREAM"), *ew = getenv("VLLM_EW");
+    const char *mask = getenv("VLLM_EW_MASK"), *sa = getenv("VLLM_SA");
+    const char *prefetch = getenv("VLLM_EW_PREFETCH");
+    if ((stream && atoi(stream) > 0) || (ew && *ew) || (mask && *mask) ||
+        (sa && *sa == '1') || (prefetch && *prefetch == '1')) return 0;
+    int emb16 = (h->flags & VQF_FLAG_EMB_F16) != 0;
+    struct TensorSpec { const char *name; uint64_t rows, cols; uint32_t qt; } specs[] = {
+        {"q41_gate", nl*ff,d,VQF_QT_Q4_1}, {"q41_up",nl*ff,d,VQF_QT_Q4_1},
+        {"q41_down",nl*d,ff,VQF_QT_Q4_1},
+        {"moe_router",nl*a->n_experts,d,VQF_QT_F32}, {"token_embed",a->vocab_size,d,emb16 ? VQF_QT_F16 : VQF_QT_F32},
+        {"attn_norm",nl*d,1,VQF_QT_F32}, {"ffn_norm",nl*d,1,VQF_QT_F32}, {"final_norm",d,1,VQF_QT_F32},
+        {"q4_q",nl*d,q,VQF_QT_Q4_0}, {"q4_k",nl*d,kv,VQF_QT_Q4_0}, {"q4_v",nl*d,kv,VQF_QT_Q4_0},
+        {"q4_o",nl*q,d,VQF_QT_Q4_0}, {"q4_lm",a->vocab_size,d,VQF_QT_Q4_0},
+        {"q_norm",nl*a->head_dim,1,VQF_QT_F32}, {"k_norm",nl*a->head_dim,1,VQF_QT_F32}
+    };
+    unsigned count = sizeof(specs)/sizeof(*specs), seen = 0;
+    for (unsigned i = 0; i < h->n_tensors; i++) {
+        const VQFTensor *e = dir+i;
+        if (!memchr(e->name, 0, sizeof(e->name)) || e->offset < h->data_offset ||
+            e->offset % VQF_ALIGN || e->offset > h->file_len || e->bytes > h->file_len-e->offset) return 0;
+        unsigned j = 0;
+        while (j < count && strcmp(specs[j].name,e->name)) j++;
+        if (j == count || (seen & (1u << j))) return 0;
+        const struct TensorSpec *s = specs+j;
+        if (e->qtype != s->qt || s->rows != e->rows || s->cols != e->cols) return 0;
+        uint64_t n = (uint64_t)e->rows * e->cols;
+        unsigned width = s->qt == VQF_QT_F16 ? 2 : 4;
+        if (s->qt == VQF_QT_Q4_1 || s->qt == VQF_QT_Q4_0) {
+            if (n % 32) return 0;
+            n /= 32;
+            width = s->qt == VQF_QT_Q4_1 ? 20 : 18;
+        }
+        if ((s->qt == VQF_QT_Q4_0 ? e->layout > 3 : e->layout != 0) ||
+            n > UINT64_MAX/width || n*width != e->bytes) return 0;
+        for (unsigned k = 0; k < i; k++)
+            if (dir[k].offset < e->offset + e->bytes && e->offset < dir[k].offset + dir[k].bytes) return 0;
+        seen |= 1u << j;
+    }
+    unsigned required = (1u << (a->has_q_norm ? count : count-2)) - 1;
+    return (seen & required) == required;
+}
+
 int vqf_load(STModelWeights *w, const char *path) {
     st_mmap_t m;
     g_vqf_loaded_flags = 0;      /* 布局展示：加载失败/未加载时归零 */
@@ -232,7 +288,7 @@ int vqf_load(STModelWeights *w, const char *path) {
     const VQFHeader *raw = (const VQFHeader *)m.data;
     if (raw->magic != VQF_MAGIC) { st_mmap_close(&m); return -1; }
     if (raw->version != VQF_VERSION && raw->version != VQF_VERSION_MOE &&
-        raw->version != VQF_VERSION_LANE) {
+        raw->version != VQF_VERSION_LANE && raw->version != VQF_VERSION_Q41) {
         if (raw->version == VQF_VERSION_DET) {
             fprintf(stderr, "[VQF] v%u is a DETECTION model (YOLO) - "
                             "load it via the YOLO path, not the LLM loader\n",
@@ -244,7 +300,8 @@ int vqf_load(STModelWeights *w, const char *path) {
         st_mmap_close(&m); return -1;
     }
     /* v5 lane-major：版本号与 Q4_LANE flag 必须一致（防头/目录漂移静默错）。 */
-    if ((raw->version == VQF_VERSION_LANE) != ((raw->flags & VQF_FLAG_Q4_LANE) != 0)) {
+    if (raw->version != VQF_VERSION_Q41 &&
+        (raw->version == VQF_VERSION_LANE) != ((raw->flags & VQF_FLAG_Q4_LANE) != 0)) {
         fprintf(stderr, "[VQF] version %u vs Q4_LANE flag mismatch\n", raw->version);
         st_mmap_close(&m); return -1;
     }
@@ -262,6 +319,18 @@ int vqf_load(STModelWeights *w, const char *path) {
         st_mmap_close(&m); return -1;
     }
     size_t d_off = (sizeof(VQFHeader) + 63) & ~(size_t)63;
+    const VQFTensor *directory = (const VQFTensor *)((const uint8_t *)m.data + d_off);
+    int q41 = h->version == VQF_VERSION_Q41;
+    if (q41 && !vqf_q41_validate(h, directory)) {
+        fprintf(stderr, "[VQF] invalid Q4_1 model or unsupported expert loading mode\n");
+        st_mmap_close(&m); return -1;
+    }
+    for (unsigned i = 0; !q41 && i < h->n_tensors; i++) {
+        if (directory[i].qtype == VQF_QT_Q4_1 || !strncmp(directory[i].name, "q41_", 4)) {
+            fprintf(stderr, "[VQF] Q4_1 experts require version 41\n");
+            st_mmap_close(&m); return -1;
+        }
+    }
     int signed_ = (h->flags & VQF_FLAG_SIGNED) ? 1 : 0;
     /* 验签决策：签名模型默认走加密（验签随解密单遍完成，默认开）；明文模型
      * 验签需全量读数据区（抵消 mmap 收益），仅 VLLM_VQF_VERIFY=1 显式开启。 */
@@ -493,21 +562,24 @@ int vqf_load(STModelWeights *w, const char *path) {
         else if (strcmp(name, "q8_up") == 0)       w->q8_up_weight   = (uint8_t *)p;
         else if (strcmp(name, "q8_down") == 0)     w->q8_down_weight = (uint8_t *)p;
         else if (strcmp(name, "q8_lm") == 0)       w->q8_lm_weight   = (uint8_t *)p;
+        else if (strcmp(name, "q41_gate") == 0) w->q41_gate = p;
+        else if (strcmp(name, "q41_up") == 0) w->q41_up = p;
+        else if (strcmp(name, "q41_down") == 0) w->q41_down = p;
         else if (strcmp(name, "q4_q") == 0) {
-            w->q4_q_weight = (uint8_t *)p;
-            w->q4_q_layout = (h->version == VQF_VERSION_LANE) ? (int)e->layout : 1;
+            w->q4_q_weight = p;
+            w->q4_q_layout = (q41 || h->version == VQF_VERSION_LANE) ? (int)e->layout : 1;
         }
         else if (strcmp(name, "q4_k") == 0) {
-            w->q4_k_weight = (uint8_t *)p;
-            w->q4_k_layout = (h->version == VQF_VERSION_LANE) ? (int)e->layout : 1;
+            w->q4_k_weight = p;
+            w->q4_k_layout = (q41 || h->version == VQF_VERSION_LANE) ? (int)e->layout : 1;
         }
         else if (strcmp(name, "q4_v") == 0) {
-            w->q4_v_weight = (uint8_t *)p;
-            w->q4_v_layout = (h->version == VQF_VERSION_LANE) ? (int)e->layout : 1;
+            w->q4_v_weight = p;
+            w->q4_v_layout = (q41 || h->version == VQF_VERSION_LANE) ? (int)e->layout : 1;
         }
         else if (strcmp(name, "q4_o") == 0) {
-            w->q4_o_weight = (uint8_t *)p;
-            w->q4_o_layout = (h->version == VQF_VERSION_LANE) ? (int)e->layout : 1;
+            w->q4_o_weight = p;
+            w->q4_o_layout = (q41 || h->version == VQF_VERSION_LANE) ? (int)e->layout : 1;
         }
         else if (strcmp(name, "q4_gate") == 0) {
             w->q4_gate_weight = (uint8_t *)p;
@@ -524,7 +596,7 @@ int vqf_load(STModelWeights *w, const char *path) {
         else if (strcmp(name, "q4_lm") == 0) {
             lm_entry = e;
             w->q4_lm_weight = (uint8_t *)p;
-            w->q4_lm_layout = (h->version == VQF_VERSION_LANE) ? (int)e->layout : 1;
+            w->q4_lm_layout = (q41 || h->version == VQF_VERSION_LANE) ? (int)e->layout : 1;
         }
         else if (strcmp(name, "x8_q") == 0)        w->x8_q_weight    = (uint8_t *)p;
         else if (strcmp(name, "x8_k") == 0)        w->x8_k_weight    = (uint8_t *)p;
@@ -585,16 +657,16 @@ int vqf_load(STModelWeights *w, const char *path) {
     if (c->is_moe) {
         /* 专家可 q4 nibble 或 q8_0（A：wmode=q8 文件无 q4_gate）；
          * 解码内核在 st_moe_ffn_sparse 内按可用权重分流。 */
-        if (!w->moe_router || (!w->q4_gate_weight && !w->q8_gate_weight) ||
+        if (!w->moe_router || (!w->q4_gate_weight && !w->q8_gate_weight && !w->q41_gate) ||
             c->n_experts <= 0) {
             fprintf(stderr, "[VQF] MoE file missing moe_router/expert weights\n");
             st_mmap_close(&m); return -1;
         }
-        fprintf(stderr, "[VQF] MoE v3: experts=%d top_k=%d moe_ffn=%d shared=%d "
+        fprintf(stderr, "[VQF] MoE v%u: experts=%d top_k=%d moe_ffn=%d shared=%d "
                         "ffn_dim=%d router=%.1fMB (f32 resident) experts=%s\n",
-                c->n_experts, c->top_k, c->moe_ffn, c->shared_experts, c->ffn_dim,
+                h->version, c->n_experts, c->top_k, c->moe_ffn, c->shared_experts, c->ffn_dim,
                 (double)c->n_layers * c->n_experts * c->dim * 4.0 / 1048576.0,
-                w->q4_gate_weight ? "q4" : "q8");
+                q41 ? "q4_1" : w->q4_gate_weight ? "q4" : "q8");
     }
     w->has_q8  = w->q8_q_weight ? 1 : 0;
     w->has_q4  = w->q4_q_weight ? 1 : 0;
@@ -1926,6 +1998,10 @@ int vqf_export_ep_shard(const char *src_path, int rank, int nranks, const char *
 
     if (m.len < sizeof(VQFHeader) || h->magic != VQF_MAGIC) {
         fprintf(stderr, "[SHARD] FAIL: 非 VQF（magic 不符）\n"); goto done;
+    }
+    if (h->version == VQF_VERSION_Q41) {
+        fprintf(stderr, "[SHARD] Q4_1 expert sharding is unsupported\n");
+        st_mmap_close(&m); return -1;
     }
     if (h->flags & VQF_FLAG_ENC) {
         fprintf(stderr, "[SHARD] FAIL: 加密 VQF 不支持分片\n"); goto done;

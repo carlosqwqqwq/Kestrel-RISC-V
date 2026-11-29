@@ -36,6 +36,8 @@
 #include <fcntl.h>
 #endif
 
+#include "vllm_platform.h"
+
 /* Graceful-stop flag: vhttp_stop() sets it and the accept loop polls it
  * through a select() with a short timeout, so a route handler (e.g. the
  * /admin shutdown endpoint) can ask the server to exit cleanly after the
@@ -261,11 +263,13 @@ static int vhttp_xfer(const char *method, const char *url, const char *extra_hea
         }
     }
 
-    size_t cap = 1u << 16, len = 0;
+    const double deadline = strcmp(method, "GET") == 0 && timeout_ms > 0
+                            ? st_now_sec() + timeout_ms / 1000.0 : 0;
+    size_t cap = max_bytes < (1u << 16) ? max_bytes : (1u << 16), len = 0;
     char *buf = (char *)malloc(cap + 1);
     if (!buf) { vclient_close(fd); return -7; }
     for (;;) {
-        if (len + 4096 > cap) {
+        if (len == cap) {
             size_t ncap = cap * 2;
             if (ncap > max_bytes) ncap = max_bytes;
             if (cap >= max_bytes) break;              /* 已达上限：停止读取（不是错误） */
@@ -273,7 +277,13 @@ static int vhttp_xfer(const char *method, const char *url, const char *extra_hea
             if (!nb) { free(buf); vclient_close(fd); return -7; }
             buf = nb; cap = ncap;
         }
-        int r = vclient_recv(fd, buf + len, 4096);
+        if (deadline) {
+            double remaining = deadline - st_now_sec();
+            if (remaining <= 0) break;
+            vclient_set_timeout_ms(fd, (int)(remaining * 1000) + 1);
+        }
+        size_t room = cap - len;
+        int r = vclient_recv(fd, buf + len, room < 4096 ? room : 4096);
         if (r <= 0) break;                            /* EOF 或超时：带着已有数据返回 */
         len += (size_t)r;
     }
@@ -448,7 +458,11 @@ static char *parse_string_body(VJsonParser *P) {
             P->p += extra + 1;
         }
     }
-    if (!buf) { buf = (char *)malloc(1); cap = 1; }
+    if (len == cap) {
+        char *terminated = (char *)realloc(buf, len + 1);
+        if (!terminated) { free(buf); return NULL; }
+        buf = terminated;
+    }
     buf[len] = '\0';
     return buf;
 }
@@ -513,7 +527,14 @@ static VJson *parse_value(VJsonParser *P) {
     char c = *P->p;
     if (c == '{') { P->depth++; VJson *v = parse_object(P); P->depth--; return v; }
     if (c == '[') { P->depth++; VJson *v = parse_array(P); P->depth--; return v; }
-    if (c == '"') { P->p++; char *s = parse_string_body(P); if (!s) return NULL; return vjson_new_string(s); }
+    if (c == '"') {
+        P->p++;
+        char *s = parse_string_body(P);
+        if (!s) return NULL;
+        VJson *v = vjson_new_string(s);
+        free(s);
+        return v;
+    }
     if (c == 't') { if (P->end - P->p >= 4 && memcmp(P->p, "true", 4) == 0) { P->p += 4; return vjson_new_bool(1); } return NULL; }
     if (c == 'f') { if (P->end - P->p >= 5 && memcmp(P->p, "false", 5) == 0) { P->p += 5; return vjson_new_bool(0); } return NULL; }
     if (c == 'n') { if (P->end - P->p >= 4 && memcmp(P->p, "null", 4) == 0) { P->p += 4; return vjson_new_null(); } return NULL; }
@@ -768,6 +789,8 @@ size_t vjson_serialize(const VJson *v, char *buf, size_t cap) {
 #define VHTTP_MAX_BODY (64u << 20)
 
 struct VHttpConn {
+    int peer_loopback;
+    char peer_ipv4[INET_ADDRSTRLEN];
 #ifdef _WIN32
     SOCKET fd;
 #else
@@ -786,7 +809,9 @@ static int vnet_recv(VHttpConn *c, char *buf, size_t len) {
 #ifdef _WIN32
     return recv(c->fd, buf, (int)len, 0);
 #else
-    return (int)recv(c->fd, buf, len, 0);
+    ssize_t n;
+    do { n = recv(c->fd, buf, len, 0); } while (n < 0 && errno == EINTR);
+    return (int)n;
 #endif
 }
 static int vnet_send(VHttpConn *c, const char *buf, size_t len) {
@@ -794,8 +819,9 @@ static int vnet_send(VHttpConn *c, const char *buf, size_t len) {
 #ifdef _WIN32
     return send(c->fd, buf, (int)len, 0);
 #else
-    int r = (int)send(c->fd, buf, len, 0);
-    return r;
+    ssize_t n;
+    do { n = send(c->fd, buf, len, 0); } while (n < 0 && errno == EINTR);
+    return (int)n;
 #endif
 }
 static void vnet_close(VHttpConn *c) {
@@ -861,7 +887,27 @@ const char *vhttp_req_header(const VHttpRequest *r, const char *name) {
     return hdr;
 }
 
-/* Read one HTTP request into conn->rbuf. Returns 0 on success. */
+/* Fixed stage labels and byte counts only: requests can contain credentials. */
+static int request_read_error(const char *stage, size_t received, size_t expected) {
+    fprintf(stderr, "[http] request rejected status=400 stage=%s received=%zu expected=%zu\n",
+            stage, received, expected);
+    return -1;
+}
+
+static int request_recv_error(const char *stage, int result, size_t received, size_t expected) {
+#ifdef _WIN32
+    int socket_error = result < 0 ? WSAGetLastError() : 0;
+#else
+    int socket_error = result < 0 ? errno : 0;
+#endif
+    fprintf(stderr, "[http] request rejected status=400 stage=%s received=%zu expected=%zu socket_error=%d\n",
+            stage, received, expected, socket_error);
+    return -1;
+}
+
+enum { REQUEST_EMPTY_CONNECTION = 1 };
+
+/* A browser can preconnect without ever sending a request. */
 static int read_request(VHttpConn *c, VHttpRequest *req) {
     /* Read until end of headers. */
     size_t hdr_end = 0;
@@ -877,20 +923,23 @@ static int read_request(VHttpConn *c, VHttpRequest *req) {
             }
             if (found) { hdr_end = (size_t)(found - c->rbuf) + 4; break; }
         }
-        if (c->rlen >= sizeof(c->rbuf)) return -1;
+        if (c->rlen >= sizeof(c->rbuf)) return request_read_error("header_limit", c->rlen, sizeof(c->rbuf));
         int n = vnet_recv(c, c->rbuf + c->rlen, sizeof(c->rbuf) - c->rlen);
-        if (n <= 0) return -1;
+        if (n <= 0) {
+            if (c->rlen == 0) return REQUEST_EMPTY_CONNECTION;
+            return request_recv_error(n ? "header_recv" : "header_eof", n, c->rlen, 0);
+        }
         c->rlen += (size_t)n;
     }
     /* Parse request line WITHOUT modifying rbuf: find_header() scans the
      * intact buffer afterwards, so no NUL may be written into it. */
     char *line = c->rbuf;
     char *eol = strstr(line, "\r\n");
-    if (!eol) return -1;
+    if (!eol) return request_read_error("request_line", hdr_end, 0);
     char *sp1 = strchr(line, ' ');
     char *sp2 = sp1 ? strchr(sp1 + 1, ' ') : NULL;
     char *sp3 = sp2 ? strchr(sp2 + 1, '\r') : NULL;
-    if (!sp1 || !sp2 || !sp3) return -1;
+    if (!sp1 || !sp2 || !sp3) return request_read_error("request_line", hdr_end, 0);
     size_t ml = (size_t)(sp1 - line);
     size_t pl = (size_t)(sp2 - sp1 - 1);
     size_t vl = (size_t)(sp3 - sp2 - 1);
@@ -903,8 +952,9 @@ static int read_request(VHttpConn *c, VHttpRequest *req) {
         (sp2[8] != '0' && sp2[8] != '1') ||
         !((ml == 3 && memcmp(line, "GET", 3) == 0) ||
           (ml == 4 && memcmp(line, "POST", 4) == 0)))
-        return -1;
-    if (ml >= sizeof(c->method_buf) || pl >= sizeof(c->path_buf)) return -1;
+        return request_read_error("request_line", hdr_end, 0);
+    if (ml >= sizeof(c->method_buf) || pl >= sizeof(c->path_buf))
+        return request_read_error("request_target_limit", pl, sizeof(c->path_buf) - 1);
     memcpy(c->method_buf, line, ml); c->method_buf[ml] = '\0';
     memcpy(c->path_buf, sp1 + 1, pl); c->path_buf[pl] = '\0';
     req->method = c->method_buf;
@@ -918,10 +968,10 @@ static int read_request(VHttpConn *c, VHttpRequest *req) {
      * those bytes across first. */
     find_header(c->rbuf, "Content-Length", c->hdr_buf, sizeof(c->hdr_buf));
     size_t body_len = c->hdr_buf[0] ? (size_t)strtoul(c->hdr_buf, NULL, 10) : 0;
-    if (body_len > VHTTP_MAX_BODY) return -1;
+    if (body_len > VHTTP_MAX_BODY) return request_read_error("body_limit", body_len, VHTTP_MAX_BODY);
     if (body_len) {
         c->body = (char *)malloc(body_len + 1);
-        if (!c->body) return -1;
+        if (!c->body) return request_read_error("body_alloc", 0, body_len);
         c->body_len = body_len;
         size_t already = c->rlen > hdr_end ? c->rlen - hdr_end : 0;
         if (already > body_len) already = body_len;
@@ -929,7 +979,7 @@ static int read_request(VHttpConn *c, VHttpRequest *req) {
         size_t got = already;
         while (got < body_len) {
             int n = vnet_recv(c, c->body + got, body_len - got);
-            if (n <= 0) return -1;
+            if (n <= 0) return request_recv_error(n ? "body_recv" : "body_eof", n, got, body_len);
             got += (size_t)n;
         }
         c->body[body_len] = '\0';
@@ -939,6 +989,8 @@ static int read_request(VHttpConn *c, VHttpRequest *req) {
         req->body = "";
         req->body_len = 0;
     }
+    req->peer_loopback = c->peer_loopback;
+    req->peer_ipv4 = c->peer_ipv4;
     req->raw = c->rbuf;
     return 0;
 }
@@ -972,9 +1024,9 @@ static int send_response(VHttpConn *c, const VHttpResponse *resp) {
                      resp->status == 500 ? "Internal Server Error" :
                      resp->status == 503 ? "Service Unavailable" : "Error",
                      ct, blen, nocache, extra);
-    if (vnet_send(c, head, (size_t)n) < 0) return -1;
-    if (blen && vnet_send(c, resp->body, blen) < 0) return -1;
-    return 0;
+    if (n < 0 || (size_t)n >= sizeof(head)) return -1;
+    if (vhttp_stream_write(c, head, (size_t)n) < 0) return -1;
+    return vhttp_stream_write(c, resp->body, blen);
 }
 
 int vhttp_stream_begin_ex(VHttpConn *conn, int status, const char *content_type,
@@ -990,13 +1042,32 @@ int vhttp_stream_begin_ex(VHttpConn *conn, int status, const char *content_type,
                      "\r\n",
                      status, status == 200 ? "OK" : "Error",
                      content_type ? content_type : "text/event-stream", extra);
-    return vnet_send(conn, head, (size_t)n) < 0 ? -1 : 0;
+    if (n < 0 || (size_t)n >= sizeof(head)) return -1;
+    return vhttp_stream_write(conn, head, (size_t)n);
 }
 int vhttp_stream_begin(VHttpConn *conn, int status, const char *content_type) {
     return vhttp_stream_begin_ex(conn, status, content_type, NULL);
 }
 int vhttp_stream_write(VHttpConn *conn, const char *data, size_t len) {
-    return vnet_send(conn, data, len) < 0 ? -1 : 0;
+    while (len) {
+        int n = vnet_send(conn, data, len);
+        if (n <= 0) return -1;
+        data += n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+void vhttp_stream_close(VHttpConn *conn) { vnet_close(conn); }
+void vhttp_stream_timeout(VHttpConn *conn, int ms) { vclient_set_timeout_ms(conn->fd, ms); }
+int vhttp_stream_disconnected(VHttpConn *conn) {
+    fd_set fds;
+    FD_ZERO(&fds);
+#ifndef _WIN32
+    if (conn->fd >= FD_SETSIZE) return 1;
+#endif
+    FD_SET(conn->fd, &fds);
+    struct timeval timeout = {0, 0};
+    return select((int)conn->fd + 1, &fds, NULL, NULL, &timeout) != 0;
 }
 int vhttp_stream_flush(VHttpConn *conn) {
     (void)conn;
@@ -1101,11 +1172,16 @@ static void serve_conn(WorkerCtx *ctx, VHttpConn *conn) {
     memset(&resp, 0, sizeof(resp));
     resp.status = 200;
 
-    if (read_request(conn, &req) != 0) {
+    int read_status = read_request(conn, &req);
+    if (read_status == REQUEST_EMPTY_CONNECTION) {
+        vnet_close(conn);
+        return;
+    }
+    if (read_status != 0) {
         static const char bad400[] =
             "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n"
             "Content-Length: 11\r\nConnection: close\r\n\r\nBad Request";
-        vnet_send(conn, bad400, sizeof(bad400) - 1);
+        vhttp_stream_write(conn, bad400, sizeof(bad400) - 1);
         vnet_close(conn);
         return;
     }
@@ -1180,7 +1256,8 @@ int vhttp_serve_ex(int port, VHttpHandler handler, void *userdata,
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    const char *local_only = getenv("VLLM_HTTP_LOOPBACK_ONLY");
+    addr.sin_addr.s_addr = htonl(local_only && strcmp(local_only, "1") == 0 ? INADDR_LOOPBACK : INADDR_ANY);
     addr.sin_port = htons((unsigned short)port);
     if (bind(listener.fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) return -1;
     if (listen(listener.fd, 32) != 0) return -1;
@@ -1250,6 +1327,8 @@ int vhttp_serve_ex(int port, VHttpHandler handler, void *userdata,
 #endif
             continue;
         }
+        conn->peer_loopback = (ntohl(ca.sin_addr.s_addr) >> 24) == 127;
+        inet_ntop(AF_INET, &ca.sin_addr, conn->peer_ipv4, sizeof(conn->peer_ipv4));
         conn->fd = cf;
         vnet_set_recv_timeout(conn, 30);   /* slow-client guard */
         g_vhttp_conns++;

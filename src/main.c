@@ -3037,6 +3037,11 @@ static int moe_ep_load(const char *model_dir, STModelWeights *w) {
         printf("[MOE-EP] FAIL: vqf_load %s\n", vqf_path);
         return -1;
     }
+    if (w->q41_gate) {
+        fprintf(stderr, "[MOE-EP] Q4_1 experts do not support EP\n");
+        st_weights_free(w);
+        return -1;
+    }
     return 0;
 }
 
@@ -3580,6 +3585,20 @@ static int run_stream_test(const char *model_dir, int n_tokens) {
     if (vqf_load(&w, vqf_path) != 0) {
         printf("[STREAM] FAIL: vqf_load %s\n", vqf_path);
         return 1;
+    }
+    if (g_moe_ep_stream) {
+        if (w.q41_gate) {
+            fprintf(stderr, "[MOE-EP] Q4_1 experts do not support EP\n");
+            st_weights_free(&w);
+            return 1;
+        }
+        st_moe_ep_set_split(g_ep_split);
+        moe_ep_apply_eplb();
+        if (st_moe_ep_root_begin(g_ep_nranks, g_ep_port) != 0) {
+            fprintf(stderr, "[MOE-EP] transport setup failed\n");
+            st_weights_free(&w);
+            return 1;
+        }
     }
     STModelConfig *cfg = &w.cfg;   /* VQF 自包含（config 内嵌） */
     printf("[STREAM] vqf_load OK (%.2fs): dim=%d layers=%d heads=%d kv=%d "
@@ -5542,20 +5561,6 @@ int main(int argc, char **argv) {
         if (!g_serve_model_dir) {
             printf("[STREAM] 需要 --model <含 model.vqf 的目录或 .vqf 文件>\n");
             return 1;
-        }
-        if (g_moe_ep_stream) {
-            /* M3.5：EP 接入真实 forward。transport 先建（等 worker），此后
-             * forward 内 FFN 段自动走 EP；结束后发哨兵收尾。 */
-            st_moe_ep_set_split(g_ep_split);
-            moe_ep_apply_eplb();
-            if (st_moe_ep_root_begin(g_ep_nranks, g_ep_port) != 0) {
-                printf("[MOE-EP-FWD] FAIL: transport 建立失败（N=%d port=%d）\n",
-                       g_ep_nranks, g_ep_port);
-                return 1;
-            }
-            printf("[MOE-EP-FWD] forward 内 FFN 走 EP（N=%d port=%d）\n",
-                   g_ep_nranks, g_ep_port);
-            fflush(stdout);
         }
         int rc_stream = run_stream_test(g_serve_model_dir, g_stream_n);
         if (g_moe_ep_stream) st_moe_ep_root_end();

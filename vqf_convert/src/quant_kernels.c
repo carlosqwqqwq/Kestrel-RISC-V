@@ -98,6 +98,32 @@ void f32_to_q8_0(uint8_t *q8_out, const float *f32_in, int n_elements) {
     }
 }
 
+/* ggml quantize_row_q4_1_ref: codes use the unrounded float scale. */
+int f32_to_q4_1(uint8_t *dst, const float *src, int n) {
+    if (n % 32) return -1;
+    for (int i = 0; i < n; i += 32, dst += 20) {
+        const float *x = src + i;
+        float min = x[0], max = x[0];
+        for (int j = 0; j < 32; ++j) {
+            if (!isfinite(x[j])) return -1;
+            if (x[j] < min) min = x[j];
+            if (x[j] > max) max = x[j];
+        }
+        float d = (max - min) / 15.0f;
+        float id = d ? 1.0f / d : 0.0f;
+        uint16_t hd = f32_to_f16_bits(d), hm = f32_to_f16_bits(min);
+        if ((hd & 0x7c00) == 0x7c00 || (hm & 0x7c00) == 0x7c00 || !isfinite(id)) return -1;
+        memcpy(dst, &hd, 2);
+        memcpy(dst + 2, &hm, 2);
+        for (int j = 0; j < 16; ++j) {
+            volatile float lo = (x[j] - min) * id, hi = (x[j + 16] - min) * id;
+            int a = (int)(lo + 0.5f), b = (int)(hi + 0.5f);
+            dst[4 + j] = (uint8_t)((a > 15 ? 15 : a) | ((b > 15 ? 15 : b) << 4));
+        }
+    }
+    return 0;
+}
+
 void f32_to_q4_0(uint8_t *q4_out, const float *f32_in, int n_elements) {
     int block_size = 32;
     int n_blocks = n_elements / block_size;

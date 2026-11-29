@@ -1,0 +1,324 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WeVisOne-VL-2B · Kestrel 管理</title>
+<style>
+:root{color-scheme:dark;--wv-bg:#0e131a;--wv-panel:#161d27;--wv-line:#2a3648;--wv-text:#d7e0ea;--wv-muted:#a1b1c4;--wv-blue:#69b0ff}
+body{margin:0;background:var(--wv-bg);color:var(--wv-text);font:15px/1.6 "Microsoft YaHei",system-ui,sans-serif}
+.wv-wrap{width:min(1080px,calc(100% - 40px));margin:auto}
+.wv-nav{border-bottom:1px solid var(--wv-line);background:var(--wv-panel)}
+.wv-nav .wv-wrap,.wv-actions,.wv-links{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+.wv-nav .wv-wrap{padding:12px 0;justify-content:space-between}.wv-nav strong{letter-spacing:.04em}
+.wv-nav a,.wv-intro a,.wv-panel a{color:var(--wv-blue);text-underline-offset:4px}
+.wv-intro{padding:32px 0 24px}.wv-intro h1{margin:0;font:650 clamp(28px,5vw,44px)/1.2 Consolas,monospace;letter-spacing:-.04em}
+.wv-intro p,.wv-panel p{margin:8px 0;color:var(--wv-muted)}.wv-links{font-size:14px}
+.wv-panel{background:var(--wv-panel);border:1px solid var(--wv-line);border-radius:10px;margin-bottom:20px;padding:clamp(16px,3vw,28px)}
+.wv-title{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}.wv-panel h2{font-size:20px;margin:0}
+.wv-panel dl,.wv-fields{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:16px;margin:16px 0}
+.wv-panel dt,.wv-panel label{color:var(--wv-muted);font-size:14px}.wv-panel dd,.wv-panel input{font:15px/1.55 Consolas,monospace}
+.wv-panel dd{margin:4px 0;overflow-wrap:anywhere}.wv-panel input,.wv-panel button{box-sizing:border-box;border:1px solid #44556b;border-radius:6px;color:var(--wv-text)}
+.wv-panel input{display:block;width:100%;background:var(--wv-bg);padding:9px;margin-top:6px}.wv-panel button{background:#233044;font:inherit;padding:8px 14px;cursor:pointer}
+.wv-panel button:enabled:hover{border-color:var(--wv-blue)}.wv-panel :focus-visible{outline:2px solid var(--wv-blue);outline-offset:2px}
+.wv-panel button:disabled{opacity:.55;cursor:default}.wv-panel .wv-primary{background:#174a7e}.wv-actions{gap:10px}
+.wv-badge{border-radius:5px;background:#233044;padding:3px 10px;font-size:14px}.wv-badge[data-state="2"]{color:#66dda6}.wv-badge[data-state="3"]{color:#ff9696}
+.wv-panel output{display:block;white-space:pre-wrap;overflow-wrap:anywhere;margin-top:10px}.wv-panel output:empty{display:none}
+@media(max-width:650px){.wv-wrap{width:calc(100% - 24px)}.wv-panel dl,.wv-fields{grid-template-columns:1fr}.wv-actions button{flex:auto}}
+</style>
+</head>
+<body>
+<nav class="wv-nav"><div class="wv-wrap"><strong>Kestrel 管理</strong><a href="/admin/">返回管理页</a></div></nav>
+<main class="wv-wrap">
+<header class="wv-intro"><h1>WeVisOne-VL-2B</h1>
+<p>腾讯微信视觉团队基于 Qwen3-VL 的统一感知模型，支持检测、描述定位、指向、计数和 OCR。</p>
+<p>官方分割和抠图还需约 960 万参数的像素解码器 <code>mask_decoder.pt</code>。仅加载主模型 VQF 可获得文本、框或点，生成掩码和透明度图需另行解码。</p>
+<div class="wv-links"><a href="https://huggingface.co/tencent/WeVisOne-VL-2B">腾讯模型卡 ↗</a><a href="https://github.com/Tencent/WeVisOne-VL">官方代码 ↗</a></div></header>
+<section class="wv-panel" aria-labelledby="wv-runtime"><div class="wv-title"><h2 id="wv-runtime">当前引擎</h2><span id="wv-state" class="wv-badge" role="status">正在读取</span></div>
+<dl><div><dt>当前主模型路径</dt><dd id="wv-live-path">—</dd></div><div><dt>当前模型 ID</dt><dd id="wv-live-id">—</dd></div></dl>
+<div class="wv-actions"><button id="wv-load" disabled>加载目标权重</button><button id="wv-refresh">刷新状态</button></div><output id="wv-status-note"></output></section>
+<section class="wv-panel" aria-labelledby="wv-config"><h2 id="wv-config">共享主模型配置</h2>
+<p>保存的字段会在引擎下次启动时生效，影响聊天和其他主模型调用。切换模型请先协调共享服务，再到管理页重启。</p>
+<div class="wv-fields"><label>目标 VQF 文件路径<input id="wv-path" spellcheck="false" autocomplete="off" placeholder="服务器上的 .vqf 文件" disabled></label><label>模型 ID<input id="wv-id" spellcheck="false" autocomplete="off" placeholder="WeVisOne-VL-2B" disabled></label></div>
+<p>建议路径以引擎从源码仓库根目录启动为例。部署在其他目录或 Linux 服务器时，请填写该服务器可读的路径。</p>
+<div class="wv-actions"><button id="wv-suggest" disabled>填入建议路径与 ID</button><button class="wv-primary" id="wv-save" disabled>保存修改</button></div>
+<output id="wv-saved">本页尚无保存记录</output><output id="wv-feedback"></output></section>
+<script>
+(() => {
+  'use strict';
+  const el = id => document.getElementById('wv-' + id);
+  const suggestion = '../modls/isLinXu--WeVisOne-VL-2B/model-q4-fixed.vqf';
+  const fields = {model_dir: el('path'), model_id: el('id')};
+  const baseline = {model_dir: '', model_id: ''};
+  const values = () => Object.fromEntries(Object.entries(fields).map(([key, input]) => [key, input.value.trim()]));
+  const target = () => fields.model_dir.value.trim();
+  const pathKey = path => /^[a-z]:[\\/]|^\\\\/i.test(path) ? path.replace(/\\/g, '/').toLowerCase() : path;
+  const samePath = path => Boolean(target() && path && pathKey(path) === pathKey(target()));
+  const knownPath = path => /(?:^|[\\/])(?:[\w.-]+--)?WeVisOne-VL-2B[\\/][^\\/]+\.vqf$/i.test(path);
+  let initialized = false, busy = false, latest = null, timer, revision = 0;
+  async function api(url, body) {
+    let response, data;
+    try {
+      response = await fetch(url, body === undefined ? {cache:'no-store'} : {
+        method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)
+      });
+      data = await response.json();
+    } catch { throw new Error('无法读取引擎响应，请检查服务连接。'); }
+    if (!response.ok || !data || data.error || data.ok === false) {
+      throw new Error('引擎请求失败（' + response.status + '）' + (data?.error?.message || data?.error || ''));
+    }
+    return data;
+  }
+  function controls() {
+    const draft = values();
+    for (const input of Object.values(fields)) input.disabled = !initialized || busy;
+    el('suggest').disabled = !initialized || busy;
+    el('save').disabled = !initialized || busy || !Object.keys(fields).some(k => draft[k] !== baseline[k]);
+    el('load').disabled = !initialized || busy || !/\.vqf$/i.test(target()) || !samePath(latest?.model_dir) || ![0,3].includes(latest?.load_state);
+  }
+  function render(s) {
+    latest = s;
+    const label = ['未加载','加载中','已就绪','加载失败'][s?.load_state] || '状态未知';
+    el('state').textContent = label + (s?.load_state === 1 && s.load_total > 0 ? ` · ${s.load_layer}/${s.load_total} 层` : '');
+    el('state').dataset.state = s?.load_state ?? '';
+    el('live-path').textContent = s?.model_dir || '—';
+    el('live-id').textContent = s?.model_id || '—';
+    const detail = [];
+    if (s?.load_state === 3) detail.push('加载失败：' + (s.load_error || '请检查引擎日志。'));
+    if (s && initialized && !samePath(s.model_dir)) detail.push('当前路径与目标不同。请核对目标、保存路径并重启引擎后加载。');
+    el('status-note').textContent = detail.join('\n');
+    controls();
+  }
+  async function refresh() {
+    const seq = ++revision;
+    clearTimeout(timer);
+    try {
+      if (!initialized) {
+        const {config, saved_model_config} = await api('/admin/api/config');
+        if (seq !== revision) return;
+        if (!config) throw new Error('缺少引擎配置。');
+        const configured = {...config, ...saved_model_config};
+        if (knownPath(configured.model_dir)) {
+          fields.model_dir.value = configured.model_dir;
+          fields.model_id.value = configured.model_id || '';
+        }
+        Object.assign(baseline, values());
+        initialized = true;
+      }
+      const s = await api('/admin/api/status');
+      if (seq === revision) render(s);
+    } catch (error) {
+      if (seq !== revision) return;
+      render(null);
+      el('status-note').textContent = error.message;
+    } finally {
+      if (seq === revision) timer = setTimeout(refresh, latest?.load_state === 1 ? 1200 : 6000);
+    }
+  }
+  function requireReady(s, expected) {
+    if (s.load_state !== 2 || s.unload_pending) throw new Error('目标模型尚未就绪或即将卸载，请查看当前引擎状态。');
+    if (!expected || !/\.vqf$/i.test(expected) || !samePath(s.model_dir) || target() !== expected) throw new Error('当前权重与试验目标路径不一致，请先核对配置。');
+  }
+  window.wevisTrialModel = async function wevisTrialModel() {
+    const expected = target();
+    const before = await api('/admin/api/status');
+    requireReady(before, expected);
+    const models = await api('/v1/models');
+    const after = await api('/admin/api/status');
+    requireReady(after, expected);
+    if (before.model_id !== after.model_id || !Array.isArray(models.data) || models.data.length !== 1) throw new Error('模型列表与引擎状态不一致，请刷新后重试。');
+    const id = models.data[0]?.id;
+    if (typeof id !== 'string' || !id.trim() || id !== (after.model_id || 'kestrel')) throw new Error('无法确认当前服务的模型 ID。');
+    return id;
+  };
+  el('refresh').onclick = refresh;
+  for (const input of Object.values(fields)) input.oninput = () => render(latest);
+  el('suggest').onclick = () => {
+    fields.model_dir.value = suggestion;
+    fields.model_id.value = 'WeVisOne-VL-2B';
+    render(latest);
+  };
+  el('save').onclick = async () => {
+    const patch = Object.fromEntries(Object.entries(values()).filter(([key, value]) => value !== baseline[key]));
+    if (!Object.keys(patch).length) return;
+    if ('model_dir' in patch && !/\.vqf$/i.test(patch.model_dir)) { el('feedback').textContent = '请填写目标 VQF 文件路径。'; return; }
+    busy = true; controls();
+    try {
+      const result = await api('/admin/api/config/patch', patch);
+      if (result.ok !== true) throw new Error('引擎未确认保存。');
+      Object.assign(baseline, patch);
+      el('saved').textContent = '本页最近保存（下次启动生效）\n' + Object.entries(patch).map(([k,v]) => (k === 'model_dir' ? '路径：' : '模型 ID：') + (v || '自动推导')).join('\n');
+      el('feedback').textContent = '';
+    } catch (error) { el('feedback').textContent = '保存失败：' + error.message; }
+    finally { busy = false; controls(); }
+  };
+  el('load').onclick = async () => {
+    busy = true; controls();
+    try {
+      const s = await api('/admin/api/status');
+      if (!samePath(s.model_dir) || ![0,3].includes(s.load_state) || s.unload_pending) throw new Error('引擎状态或目标已变化，请刷新后重试。');
+      const result = await api('/admin/api/model/load', {});
+      if (result.ok !== true) throw new Error('引擎未确认加载请求。');
+      el('feedback').textContent = '已提交加载请求，进度见当前引擎。';
+    } catch (error) { el('feedback').textContent = '加载请求失败：' + error.message; }
+    finally { busy = false; await refresh(); }
+  };
+  refresh();
+})();
+</script>
+<section id="wevis-trial" aria-labelledby="wevis-trial-heading">
+<style>
+#wevis-trial { color:var(--tx,inherit); min-width:0 }
+#wevis-trial h2 { margin:0 0 1rem; font-size:1.15rem }
+#wevis-trial .wt-grid { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.4fr); gap:1.25rem; align-items:start }
+#wevis-trial .wt-controls { display:grid; gap:.9rem; min-width:0 }
+#wevis-trial label { display:grid; gap:.35rem; font-weight:600 }
+#wevis-trial :is(input,select,textarea) { box-sizing:border-box; width:100%; min-width:0; padding:.5rem; border:1px solid var(--bd,#657687); border-radius:5px; color:inherit; background:var(--panel2,Canvas); font:inherit }
+#wevis-trial textarea { resize:vertical }
+#wevis-trial button { justify-self:start; padding:.55rem 1rem; border:0; border-radius:5px; background:var(--acc,#4da3ff); color:#101b27; font:inherit; font-weight:650; cursor:pointer }
+#wevis-trial button:disabled { opacity:.5; cursor:default }
+#wevis-trial .wt-view { display:grid; place-items:center; min-height:12rem; min-width:0; overflow:hidden; border:1px solid var(--bd,#657687); border-radius:6px; background:var(--bg,Canvas) }
+#wevis-trial .wt-stage { position:relative; max-width:100%; line-height:0; overflow:hidden }
+#wevis-trial img { display:block; width:auto; height:auto; max-width:100%; max-height:64vh }
+#wevis-trial .wt-overlay { position:absolute; inset:0; pointer-events:none }
+#wevis-trial .wt-mark { position:absolute; box-sizing:border-box; border:2px solid #31efff; box-shadow:0 0 0 1px #13242d,inset 0 0 0 1px #13242d }
+#wevis-trial .wt-point { width:10px; height:10px; border-radius:50%; background:#133d52; transform:translate(-50%,-50%) }
+#wevis-trial [role=status],#wevis-trial .wt-empty { color:var(--tx2,inherit); font-size:.9rem }
+#wevis-trial pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:18rem; overflow:auto; margin:.5rem 0; user-select:text }
+#wevis-trial [hidden] { display:none!important }
+@media(max-width:680px) { #wevis-trial .wt-grid { grid-template-columns:minmax(0,1fr) } }
+</style>
+<h2 id="wevis-trial-heading">单图试验</h2>
+<div class="wt-grid">
+  <div class="wt-controls">
+    <label>图片（JPEG / PNG）<input type="file" accept="image/jpeg,image/png"></label>
+    <label>任务<select><option value="locate">目标定位</option><option value="count">目标计数</option><option value="point">目标指向</option><option value="ocr">文字识别（OCR）</option></select></label>
+    <label>提示词<textarea rows="3"></textarea></label>
+    <button type="button" disabled>运行试验</button>
+  </div>
+  <div class="wt-view"><span class="wt-empty">选择图片后在此预览标注</span><div class="wt-stage" hidden><img alt="本次试验原图"><div class="wt-overlay" aria-hidden="true"></div></div></div>
+</div>
+<p role="status" aria-live="polite"></p>
+<details hidden open><summary>模型回复原文</summary><pre></pre></details>
+<script>
+(() => {
+  const root = document.getElementById('wevis-trial');
+  const get = selector => root.querySelector(selector);
+  const file = get('input'), task = get('select'), prompt = get('textarea'), run = get('button');
+  const stage = get('.wt-stage'), empty = get('.wt-empty'), overlay = get('.wt-overlay');
+  const status = get('[role=status]'), raw = get('pre'), details = get('details');
+  const presets = {
+    locate: ['Locate the cat and give its bounding box.', 64],
+    count: ['Count all cats in the image. Point to each cat and give the total count.', 256],
+    point: ['Point to the cat in the image.', 96],
+    ocr: ['Read the text in the image and give the bounding box for each text region.', 512]
+  };
+  let imageVersion = 0, requestVersion = 0, url = '', active = null;
+  prompt.value = presets[task.value][0];
+  function refresh() { run.disabled = !url || !prompt.value.trim() || !!active; }
+  function reset() {
+    ++requestVersion;
+    if (active) active.abort();
+    active = null;
+    raw.textContent = ''; details.hidden = true; overlay.replaceChildren();
+    status.textContent = ''; refresh();
+  }
+  task.onchange = () => { prompt.value = presets[task.value][0]; reset(); };
+  prompt.oninput = reset;
+  file.onchange = async () => {
+    const version = ++imageVersion, selected = file.files[0];
+    url = ''; reset(); stage.hidden = true; empty.hidden = false;
+    if (!selected) return;
+    try {
+      const header = new Uint8Array(await selected.slice(0,8).arrayBuffer());
+      const png = [137,80,78,71,13,10,26,10].every((v,i) => header[i] === v);
+      const jpeg = header[0] === 255 && header[1] === 216 && header[2] === 255;
+      if (!png && !jpeg) throw new Error('请选择有效的 JPEG 或 PNG 图片。');
+      if (version !== imageVersion) return;
+      const data = await new Promise((resolve,reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(new Error('无法读取图片，请重新选择。'));
+        reader.readAsDataURL(selected.slice(0,selected.size,png ? 'image/png' : 'image/jpeg'));
+      });
+      if (version !== imageVersion) return;
+      const preview = new Image(); preview.alt = selected.name; preview.src = data;
+      await preview.decode();
+      if (version !== imageVersion) return;
+      get('img').replaceWith(preview); url = data; stage.hidden = false; empty.hidden = true;
+      status.textContent = ''; refresh();
+    } catch (error) {
+      if (version === imageVersion) status.textContent = error.name === 'EncodingError' ? '图片解码失败，请检查文件是否完整。' : error.message;
+    }
+  };
+  function parseMarks(text) {
+    const marks = [];
+    let incomplete = false, invalid = false;
+    const tags = /<(box|point)>|<\/(box|point)>/gi;
+    let open = null;
+    for (const tag of text.matchAll(tags)) {
+      if (tag[1]) {
+        if (open) incomplete = true;
+        open = {kind:tag[1].toLowerCase(), start:tag.index + tag[0].length};
+        continue;
+      }
+      if (!open || tag[2].toLowerCase() !== open.kind) { invalid = true; open = null; continue; }
+      const body = text.slice(open.start, tag.index).trim();
+      const values = Array.from(body.matchAll(/<(\d+)>/g), m => Number(m[1]));
+      const point = open.kind === 'point'; open = null;
+      if (!/^(?:<\d+>\s*)+$/.test(body) || values.length !== (point ? 2 : 4) || values.some(n => n > 1000)) { invalid = true; continue; }
+      const [x,y,right,bottom] = values;
+      if (!point && (right <= x || bottom <= y)) { invalid = true; continue; }
+      marks.push({point,x,y,right,bottom});
+    }
+    return {marks, incomplete:incomplete || !!open, invalid};
+  }
+  function showResult(text, reason) {
+    raw.textContent = text; details.hidden = false;
+    const {marks,incomplete,invalid} = parseMarks(text);
+    let boxes = 0;
+    for (const {point,x,y,right,bottom} of marks) {
+      const mark = document.createElement('span');
+      mark.className = point ? 'wt-mark wt-point' : 'wt-mark';
+      mark.style.left = `${x/10}%`; mark.style.top = `${y/10}%`;
+      if (!point) { boxes++; mark.style.width = `${(right-x)/10}%`; mark.style.height = `${(bottom-y)/10}%`; }
+      overlay.append(mark);
+    }
+    const truncated = reason === 'length' || incomplete;
+    const none = /^(?:None|<ref>[^<>]*<\/ref>\s*(?:None|<(box|point)>\s*None\s*<\/\1>)|<(box|point)>\s*None\s*<\/\2>)$/i.test(text.trim());
+    const report = marks.length ? `已标注 ${boxes} 个框、${marks.length-boxes} 个点。` : none ? '模型返回 None，未找到目标。' : '未解析到完整有效的框或点，请查看原文。';
+    status.textContent = (truncated ? '回复已截断或标记未闭合。' : '') + report + (marks.length && invalid ? '已跳过无效标记。' : '');
+  }
+  run.onclick = async () => {
+    if (run.disabled) return;
+    reset();
+    const version = requestVersion, controller = new AbortController(); active = controller; refresh();
+    status.textContent = '正在检查模型…';
+    try {
+      const model = await wevisTrialModel();
+      if (version !== requestVersion) return;
+      if (typeof model !== 'string' || !model.trim()) throw new Error('请先加载 WeVisOne 模型并等待就绪。');
+      status.textContent = '正在推理，首次处理图片可能需要数分钟。';
+      const response = await fetch('/v1/chat/completions', {
+        method:'POST', headers:{'Content-Type':'application/json'}, signal:controller.signal,
+        body:JSON.stringify({model, temperature:0, max_tokens:presets[task.value][1], stream:false,
+          messages:[{role:'user',content:[{type:'image_url',image_url:{url}},{type:'text',text:prompt.value}]}]})
+      });
+      const data = await response.json().catch(() => null);
+      if (version !== requestVersion) return;
+      if (!response.ok || data?.error) throw new Error(data?.error?.message || (typeof data?.error === 'string' && data.error) || `服务请求失败（HTTP ${response.status}）。`);
+      const choice = data?.choices?.[0];
+      if (typeof choice?.message?.content !== 'string') throw new Error('服务未返回有效的聊天回复。');
+      showResult(choice.message.content, choice.finish_reason);
+    } catch (error) {
+      if (version === requestVersion) status.textContent = error instanceof TypeError ? '请求失败，请检查服务连接后重试。' : (error.message || '试验失败，请重试。');
+    } finally {
+      if (version === requestVersion) { active = null; refresh(); }
+    }
+  };
+})();
+</script>
+</section>
+</main>
+</body>
+</html>

@@ -2,7 +2,7 @@
 
 [English](README.en.md) | **简体中文**
 
-**纯 C11、零第三方运行时依赖的 RISC-V（rv64gcv）模型协同推理平台（SpacemiT K1 开发基准）。**
+**面向 SpacemiT K1（rv64gcv）的模型协同推理平台。** 主推理引擎使用 C11；板端语音识别和合成通过独立程序接入。项目源码同步到 [GitHub](https://github.com/m13253246268-ship-it/Kestrel-RISC-V) 和 [Gitee](https://gitee.com/pei-xiaoguang/kestrel-risc-v)。
 
 > **Kestrel（红隼）** 为本平台的品牌 / 对外名（取义：最小猛禽、俯冲精确——边缘小模型 + 可验证推理）。
 > 工程名与可执行文件为 `vllm_kestrel`：下文命令、日志与代码中的 `vllm_kestrel` / `vllm` 均指本平台。
@@ -17,14 +17,27 @@ vllm_kestrel 是一个从零自研、面向 RISC-V 边缘设备的纯 C 模型**
   `/v1/ask` 按显式字段路由到 chat / rag / decide / scene 四条链（见「协同推理」）。
 - **纯 CPU 推理**：手写 RVV 量化 GEMM/GEMV（4×4、lane-major、col-major 多布局）、自研线程池
   `vllm_tp`，不依赖 GPU/NPU/MAC 即可运行。
-- **零第三方依赖**：自研 SM3/SM4/SM2 国密原语、自研线程池（替代 OpenMP），单文件 mmap 权重格式 VQF；
-  标准构建仅需 gcc + libm。
+- **主引擎依赖**：使用自研线程池和国密原语，以 mmap 加载 VQF 权重。K1 发布构建使用 GCC、glibc、libm 和 libgomp；Zipformer 与 Sano 的模型和运行库单独配置。
 - **自研 VQF 单文件格式**：mmap 直挂、按需建页、多量化布局（Q4/Q8、row/lane/col-major）随张量固化，
   支持 MoE 专家连续布局（EC）与 lane sidecar。
 - **长上下文工程优化**：稀疏注意力、prefix-KV 前缀复用、L3 分层驻留（逐层推理）、磁盘 KV 持久化、
   投机解码、连续批处理（详见 [docs/模型适配.md](docs/模型适配.md)）。
 
 ---
+
+## K1 发布包快速启动
+
+已取得 `kestrel-k1.tar.gz` 的用户可在 K1 的空目录中执行以下命令。源码检出后的编译与权重准备见[启动流程](#启动流程)。
+
+```sh
+tar -xzf kestrel-k1.tar.gz
+cd kestrel-k1
+sha256sum -c SHA256SUMS && PORT=18081 ./start.sh
+```
+
+保持服务在前台运行。在电脑另开终端执行 `ssh -N -L 18080:127.0.0.1:18081 用户名@板地址`，再访问 `http://127.0.0.1:18080/chat/` 聊天，或访问 `http://127.0.0.1:18080/admin/asr` 测试语音。省略 `PORT` 可自动选择空闲端口，实际值见包内 `run/port`。停止时在启动窗口按 Ctrl+C。
+
+包内带 Qwen3-0.6B 文本模型。语音默认使用 Zipformer 中文 14M 和 Sano TTS，所需语音模型及第三方运行库从板上已有安装读取。新板按随包《K1启动说明》准备资源，或通过 `ZIPFORMER_DIR`、`ZIPFORMER_LIB_DIR`、`SANO_DIR` 指向已有目录。启动服务后，可从包根目录用 `./listen.sh --wav /路径/录音.wav` 验证中文转写（16 kHz、单声道、PCM16）。在管理页输入新的中文短句即可验证合成，使用实体麦克风前需选择板端 ALSA 设备。
 
 ## WeVisOne-VL-2B 图像定位与 K1 性能
 
@@ -53,6 +66,21 @@ taskset -c 0-3 ./build-riscv/vllm_kestrel --serve --auto-load --threads 4 \
 词表重排默认关闭，开启后额外占用 167.73 MiB。13 次真实输入的全部 152,680 个 logits 与基线逐位一致。视觉优化前后三组请求的 token ID 和定位框均一致。新图的主要耗时在视觉前馈网络，翻转图的 24 层前馈计算从 253.22 s 降至 112.37 s。[图文测试脚本](tools/bench/wevis_hot_cat.py) · [Q8 微基准](tools/bench/wevis_q8b_micro.c)
 
 另一次同板测试使用 34 个相同文本输入 token，双方均复用 33 个前缀 token 并生成 10 个 token。三次重复请求的解码速度中位数为 Kestrel **3.47 token/s**、官方 llama.cpp **1.98 token/s**。该轮首次猫图首响应分别为 **391.31 s**（Kestrel 未启用视觉汇编）和 **141.95 s**。两端使用同源权重，格式分别为 Q4 VQF 和 GGUF Q4_0 + mmproj。[llama.cpp 测试版本](https://github.com/ggml-org/llama.cpp/commit/08c252e221759e0f69e80f0450b295c92d2344e1)
+
+### K1-X 四核视觉投影优化与融合实验
+
+当前实现保留了 merger 的 RVV 权重复用。在上述启动命令中额外设置 `VLLM_VIS_RVV=1`，WeVisOne 的主视觉投影和 DeepStack 投影可分组处理最多 8 个视觉 token。本轮 A、B 都开启该环境变量并使用相同的 Q8 内核，唯一的构建差异是 merger 实现。
+
+每个尺寸按 A–B–B–A 交错运行，每轮在独立服务进程就绪后发送首张图。从客户端发起流式请求开始计时，首可见输出取首个非空白内容，首框取首个完整 `</box>` 到达时刻。下表为每版两次请求的均值，448 输入由同一张 224 猫图放大得到。
+
+| 输入 | 视觉 token | 首可见输出，原版 → 优化版 | 首框，原版 → 优化版 | 首框耗时下降 |
+|---|---:|---:|---:|---:|
+| 224 × 224 | 49 | 32.49 → 23.36 s | 34.94 → 25.80 s | 26.14% |
+| 448 × 448 | 196 | 132.56 → 97.89 s | 135.05 → 100.38 s | 25.67% |
+
+同尺寸四轮的完整回复、24 个生成 token ID 和定位框均一致。[Merger 逐轮结果与输出](tools/bench/wevis_k1_merger_results.txt)
+
+随后以已优化的 merger 为基线，分别验证 FC2＋偏置＋残差、FC1＋偏置＋GELU，以及两者同时融合。两个尺寸共 16 次独立进程首图请求。三个候选均通过输出对拍，首框平均耗时相对同轮基线的变化均小于 0.25%，未达到本轮 3% 的采用门槛，故保留现有前馈实现。离线 Q8 权重预打包的启动与内存收益尚未测量。[融合实验逐轮结果](tools/bench/wevis_k1_fusion_results.txt)
 
 ## MiniCPM5-1B：Q4_0 与 K1 验证
 
@@ -96,6 +124,8 @@ RVV prefill 已共享 QKV、Gate/Up 激活量化，并通过在向量寄存器�
   - [④ 向量嵌入 Qwen3-Embedding](#集合-④向量嵌入-qwen3-embedding)
   - [⑤ 决策 Laya](#集合-⑤决策-laya)
   - [⑥ 检测 YOLO](#集合-⑥检测-yolo)
+- [K1 中文流式语音识别（Zipformer）](#k1-中文流式语音识别zipformer)
+- [K1 本地文字转语音方案](#k1-本地文字转语音方案)
 - [启动流程](#启动流程)
 - [正确性与性能验证](#正确性与性能验证)
 - [模型转换工具](#模型转换工具vqf_convert)
@@ -500,6 +530,63 @@ v11 含 C2PSA 注意力，按版分别适配。
 
 ---
 
+## K1 中文流式语音识别（Zipformer）
+
+Zipformer 用于本地语音转文字。K1 使用 sherpa-onnx 上游收录的中文 14M 流式预训练模型 `sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23`，按音频块增量解码。Kestrel 提供板端麦克风采集、常驻识别进程和网页实时回显。[上游模型与权重说明](https://k2-fsa.github.io/sherpa/onnx/pretrained_models/online-transducer/zipformer-transducer-models.html) · [板端识别实现](tools/voice/zipformer_capture.py)
+
+### 配置模型与收句参数
+
+在 K1 本机或通过 SSH 本地转发打开 `/admin/asr`，展开「Zipformer 流式模型参数」。例如在测试电脑执行 `ssh -N -L 18080:127.0.0.1:8080 <用户>@<K1地址>`，保持连接，再打开 `http://127.0.0.1:18080/admin/asr`。局域网 IP 直连页面会跳过监听配置的读取，即使板上已保存路径，这些栏位也会显示为空。
+
+下表是当前 K1 部署示例。五个文件都位于板端 `/mnt/ssd/kestrel/asr-models/zipformer/`，在表单中填写**板端绝对路径**。
+
+| 管理页字段 | 板端文件或参数 |
+|---|---|
+| 桥接动态库 | `libzipformer.so`（与板端运行环境匹配的动态库） |
+| Encoder | `encoder-epoch-99-avg-1.int8.onnx` |
+| Decoder | `decoder-epoch-99-avg-1.int8.onnx` |
+| Joiner | `joiner-epoch-99-avg-1.int8.onnx` |
+| Tokens | `tokens.txt`（与权重配套的词表） |
+| 线程数 | 可从 `2` 开始，也是识别器默认值 |
+| 端点静音秒数 | 已有识别文字后，用于判断收句的尾静音阈值。识别器默认 `1.2` 秒，普通对话可试 `0.8`，短口令可试 `0.6`；调低后应检查句中停顿是否导致提前收句 |
+
+要让**唤醒后的监听程序**使用该模型，在「识别后端」选择 `Zipformer`，保存后在下次启动监听时生效。监听程序需读取同一份管理配置；留空的监听参数沿用其原配置。仅测试网页实时识别时，可直接使用下面的测试入口，无需切换唤醒后的识别后端。
+
+### 测试板端麦克风
+
+1. 在 `/admin/asr` 的录音来源中选择「远程 K1 服务端设备」，再选择板端麦克风，例如 Webcam C170 的 `USB Audio`。局域网直连录音需使用已获授权的测试电脑，也可通过上述 SSH 转发访问。
+2. 在 **Zipformer 实时识别测试**区域按住「按住说话」，对着板端麦克风讲话，观察逐步更新的文字。松开或达到静音端点后显示最终结果，按 `Esc` 可取消。
+3. 若要比较整句转写，可使用同页 Paraformer 或 Audio8 的录音按钮。这两个入口在松开后提交完整 WAV，因此其等待时间不能作为 Zipformer 的首字延迟。
+
+## K1 本地文字转语音方案
+
+**固定回复可使用现有监听程序。** 例如，设备收到“你好”后总是回答“我在”，可以提前录制或合成 `hello.wav`，将它放到板端，再在 `/admin/asr` 的「指令到回复 WAV 的 JSON 映射」中填写 `{"你好":"/mnt/ssd/kestrel/replies/hello.wav"}`。保存并重新启动监听后，识别结果命中“你好”时，程序通过 ALSA 默认播放设备播放该文件。上线前可用 `aplay -D default /mnt/ssd/kestrel/replies/hello.wav` 确认扬声器实际出声。[播放实现](tools/voice/voice.py)
+
+**发布包默认使用 Sano 合成中文。** `/admin/asr` 可调整语速（0.5–2，默认 1）和 CPU（默认自动）。Piper 与 g2pW 将中文转换为音素，原生程序读取 Sano VQF，使用 RVV 卷积生成波形。管理接口返回单声道 8 kHz PCM16 WAV。通过上述 SSH 隧道可在电脑端执行以下命令，将一次实际合成保存到当前目录。[中文前端](tools/voice/sano_frontend.py) · [原生合成](tools/voice/sano_native.cpp) · [语音工作进程](tools/voice/tts_stream.py)
+
+```sh
+curl -fsS -H 'Content-Type: text/plain; charset=utf-8' \
+  --data-binary '你好，欢迎使用语音合成。' \
+  http://127.0.0.1:18080/admin/api/asr/test/tts -o demo.wav
+```
+
+**可选后端 MeloTTS 支持中英双语。** 在 `/admin/asr` 的「中英语音合成测试」中选择输出端，点击「合成并播放」。浏览器通过 Web Audio 播放 PCM，也可选择 K1 的默认 ALSA 设备播放。两个输出端均使用模型报告的采样率，支持停止播放。将 `tools/voice/tts_stream.py` 和使用匹配版本 `c-api.h`、`-lsherpa-onnx-c-api` 编译的 `tools/voice/tts_phrase.c` 程序（命名为 `tts_phrase`）放在 `/mnt/ssd/kestrel/voice/tts/bin/`。同级 `lib/` 存放运行库，`vits-melo-tts-zh_en/` 存放解压后的模型包。首次部署时将 `tools/voice/melo_terms.txt` 的两条记录追加到原版 `lexicon.txt`，分别用于逐字母朗读 USB 和按单词朗读 Kestrel。[上游模型与命令示例](https://k2-fsa.github.io/sherpa/onnx/tts/pretrained_models/vits.html) · [模型下载包](https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-melo-tts-zh_en.tar.bz2)
+
+在 K1 上准备启用 TTS 的 RISC-V 版 `sherpa-onnx-offline-tts`，加入 `PATH`，将模型包解压到下方示例目录。先独立合成一句短回复并试听：
+
+```sh
+model_dir=/mnt/ssd/kestrel/voice/tts/vits-melo-tts-zh_en
+sherpa-onnx-offline-tts \
+  --vits-model="$model_dir/model.onnx" \
+  --vits-lexicon="$model_dir/lexicon.txt" \
+  --vits-tokens="$model_dir/tokens.txt" \
+  --tts-rule-fsts="$model_dir/phone.fst,$model_dir/date.fst,$model_dir/number.fst" \
+  --sid=0 --output-filename=/tmp/kestrel-tts-test.wav \
+  '当前温度是23度。' && aplay -D default /tmp/kestrel-tts-test.wav
+```
+
+**对话接入与验收。** 命令行试听通过后，可将 TTS 模型常驻。Zipformer 确认收句后，由设备指令逻辑或语言模型产生回复文本；第一句文本就绪即送入 TTS，合成后立即播放，其余句子按顺序合成和播放。板端测试应分别记录冷启动和常驻时的「首句文本就绪 → 扬声器首次出声」，再测完整的「用户说完 → 扬声器首次出声」。用麦克风回采确认实际出声时刻，并用含数字、日期的回复核对读音。当前尚无此模型在 K1 上的合成耗时或端到端延迟实测值。
+
 ## 启动流程
 
 从裸板到 HTTP 就绪共 4 步：**构建 → 权重就位 → 启动 → 验证**。
@@ -665,7 +752,7 @@ SM2 供应链签名，二者可叠加。
 |---|---|
 | 可执行文件 | `vllm_kestrel` ≈ **1.3 MB**（rv64gcv Release，K1 板端实测 **1,302,384 B**），零第三方 .so |
 | 源码 | 纯 C11，单工程单产物（include + src + serve + model + tools） |
-| 运行时依赖 | 无第三方运行时——标准构建仅需 gcc + libm |
+| K1 发布构建的运行依赖 | 主程序使用 glibc、libm、libgomp；语音扩展另需 sherpa-onnx、ONNX Runtime 与 Sano 中文前端 |
 | 代码内第三方 | 仅 `stb_image.h`（MIT, Sean Barrett）与 llama.cpp 派生 4×4 asm 内核（MIT, The ggml authors） |
 | 自研件 | RVV 量化 GEMM/GEMV、线程池 `vllm_tp`、国密 SM3/SM4/SM2、VQF 单文件 mmap 格式 |
 

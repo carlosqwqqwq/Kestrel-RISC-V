@@ -69,6 +69,8 @@ typedef struct VHttpRequest {
     const char *query;       /* raw query or "" */
     const char *body;        /* body ("" if none) */
     size_t body_len;
+    int peer_loopback;
+    const char *peer_ipv4;   /* numeric address from accept() */
     const char *raw;         /* full raw request (for header lookup) */
 } VHttpRequest;
 
@@ -126,6 +128,10 @@ int vhttp_stream_begin_ex(VHttpConn *conn, int status, const char *content_type,
                           const char *extra_header);
 int vhttp_stream_write(VHttpConn *conn, const char *data, size_t len);
 int vhttp_stream_flush(VHttpConn *conn);
+/* Raw binary streaming, without the SSE completion marker. */
+void vhttp_stream_close(VHttpConn *conn);
+int vhttp_stream_disconnected(VHttpConn *conn);
+void vhttp_stream_timeout(VHttpConn *conn, int ms);
 /* Finish a streaming response (sends final chunk + closes). */
 int vhttp_stream_done(VHttpConn *conn);
 

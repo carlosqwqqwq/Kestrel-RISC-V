@@ -14671,6 +14671,71 @@ static inline float vq4x4_w(const uint8_t *tile, int ri, int k) {
     return vq_f16(h) * (float)(nib - 8);
 }
 
+#if ST_HAVE_RVV
+typedef struct {
+    const uint8_t *base;
+    size_t stride;
+    int blocks;
+    const float *av;
+    float p, *y;
+} rv_down_ctx;
+
+static inline __attribute__((always_inline)) void rv_down_slots(
+        const rv_down_ctx *c, const rv_down_ctx *second, int rg,
+        float *out, float *out2) {
+    const uint8_t *tile = c->base + (size_t)rg * c->stride;
+    const float *x = c->av;
+    const size_t vl = 4;
+    vfloat32m1_t acc = __riscv_vfmv_v_f_f32m1(0, vl);
+    vfloat32m1_t acc2 = acc;
+    for (int cb = 0; cb < c->blocks; cb++, x += 32) {
+        const uint8_t *block = tile + (size_t)cb * 72;
+        float scales[4];
+        for (int r = 0; r < 4; r++) {
+            uint16_t h;
+            memcpy(&h, block + 2 * r, sizeof h);
+            scales[r] = vq_f16(h);
+        }
+        vfloat32m1_t scale = __riscv_vle32_v_f32m1(scales, vl);
+        /* Each word holds four bytes from one row. Visit low nibbles first. */
+        #pragma GCC unroll 2
+        for (int half = 0; half < 2; half++) {
+            #pragma GCC unroll 4
+            for (int chunk = 0; chunk < 4; chunk++) {
+                vuint32m1_t words = __riscv_vle32_v_u32m1(
+                    (const uint32_t *)(block + 8 + chunk * 16), vl);
+                #pragma GCC unroll 4
+                for (int j = 0; j < 4; j++) {
+                    vuint32m1_t left = __riscv_vsll_vx_u32m1(words, 28 - 8 * j - 4 * half, vl);
+                    vint32m1_t q = __riscv_vsra_vx_i32m1(__riscv_vreinterpret_v_u32m1_i32m1(left), 28, vl);
+                    vfloat32m1_t w = __riscv_vfmul_vv_f32m1(scale, __riscv_vfcvt_f_x_v_f32m1(q, vl), vl);
+                    acc = __riscv_vfadd_vv_f32m1(acc, __riscv_vfmul_vf_f32m1(w, x[16 * half + 4 * chunk + j], vl), vl);
+                    if (second) {
+                        const float x2 = second->av[cb * 32 + 16 * half + 4 * chunk + j];
+                        acc2 = __riscv_vfadd_vv_f32m1(acc2, __riscv_vfmul_vf_f32m1(w, x2, vl), vl);
+                    }
+                }
+            }
+        }
+    }
+    __riscv_vse32_v_f32m1(out, acc, vl);
+    if (second) __riscv_vse32_v_f32m1(out2, acc2, vl);
+}
+
+static void rv_down_worker(void *arg, int rg) {
+    const rv_down_ctx *slot = arg;
+    float dot[4];
+    rv_down_slots(slot, NULL, rg, dot, NULL);
+    const size_t vl = 4;
+    float *out = slot->y + 4 * rg;
+    vfloat32m1_t acc = __riscv_vle32_v_f32m1(dot, vl);
+    vfloat32m1_t sum = __riscv_vfadd_vv_f32m1(__riscv_vle32_v_f32m1(out, vl),
+                            __riscv_vfmul_vf_f32m1(acc, slot->p, vl), vl);
+    __riscv_vse32_v_f32m1(out, sum, vl);
+}
+
+#endif
+
 /* ---- q4 4x4-tile AVX2 f32 decode（MoE FFN gate/up/down 内核，llama Q4_0_4x4 式）----
  * 目标：decode 热点 st_moe_ffn_sparse_q4 目前逐元素标量（vq4x4_w 每个 (ri,k) 一次
  * 字节拆解 + f16 转换）。本内核一次处理一个 72B tile 的全部 4 行 × 32 列：
@@ -16832,6 +16897,29 @@ static void arm_dn_f32_worker(void *ctx_, int rg) {
 }
 #endif /* __aarch64__ && ST_HAVE_NEON && !ST_ARCH_X86 */
 
+static void moe_route_trace(int l, int layers, int tk, const int *sel, const float *pr) {
+    /* 路由轨迹探针（VLLM_MOE_TRACE=<文件路径>，默认关；只读 sel/pr，FP 零影响）。
+     * 每行：tok layer e0..e{tk-1} p0..p{tk-1}；tok 以 l==0 计数（单 token 路径 = decode）。 */
+    {
+        static int tr_on = -1;
+        static FILE *tr_fp = NULL;
+        static int tr_tok = -1;
+        if (tr_on < 0) {
+            const char *e = getenv("VLLM_MOE_TRACE");
+            tr_fp = (e && e[0]) ? fopen(e, "a") : NULL;
+            tr_on = tr_fp ? 1 : 0;
+        }
+        if (tr_on) {
+            if (l == 0) tr_tok++;
+            fprintf(tr_fp, "%d %d", tr_tok, l);
+            for (int k = 0; k < tk; k++) fprintf(tr_fp, " %d", sel[k]);
+            for (int k = 0; k < tk; k++) fprintf(tr_fp, " %.4f", pr[k]);
+            fputc('\n', tr_fp);
+            if (l == layers - 1) fflush(tr_fp);
+        }
+    }
+}
+
 static void st_moe_ffn_sparse_q4(const STModelWeights *w, int l,
                                  const float *x_ffn, float *y) {
     const STModelConfig *c = &w->cfg;
@@ -16924,26 +17012,7 @@ static void st_moe_ffn_sparse_q4(const STModelWeights *w, int l,
     }
     if (prf) mpt_rt += vllm_tp_wtime() - trt0;
 
-    /* 路由轨迹探针（VLLM_MOE_TRACE=<文件路径>，默认关；只读 sel/pr，FP 零影响）。
-     * 每行：tok layer e0..e{tk-1} p0..p{tk-1}；tok 以 l==0 计数（单 token 路径 = decode）。 */
-    {
-        static int tr_on = -1;
-        static FILE *tr_fp = NULL;
-        static int tr_tok = -1;
-        if (tr_on < 0) {
-            const char *e = getenv("VLLM_MOE_TRACE");
-            tr_fp = (e && e[0]) ? fopen(e, "a") : NULL;
-            tr_on = tr_fp ? 1 : 0;
-        }
-        if (tr_on) {
-            if (l == 0) tr_tok++;
-            fprintf(tr_fp, "%d %d", tr_tok, l);
-            for (int k = 0; k < tk; k++) fprintf(tr_fp, " %d", sel[k]);
-            for (int k = 0; k < tk; k++) fprintf(tr_fp, " %.4f", pr[k]);
-            fputc('\n', tr_fp);
-            if (l == c->n_layers - 1) fflush(tr_fp);
-        }
-    }
+    moe_route_trace(l, c->n_layers, tk, sel, pr);
 
     /* 跨层路由预测探针（M3，默认关，只读诊断，不参与任何输出计算）：
      *   VLLM_XL_PROBE=1：
@@ -17353,6 +17422,9 @@ static void st_moe_ffn_sparse_q4(const STModelWeights *w, int l,
                     double tda = prf ? vllm_tp_wtime() : 0;
                     for (int ri = 0; ri < d; ri++) y[(size_t)ri] += p * dn_contrib[ri];
                     if (prf) mpt_da += vllm_tp_wtime() - tda;
+                } else if (!Ds && !dn_ec_env() && rv_q4_rvv_on()) {
+                    rv_down_ctx dc = { D + (size_t)cb0 * 72, gdB, cbe, av, p, y };
+                    vllm_tp_parfor(0, d >> 2, rv_down_worker, &dc);
                 } else
 #endif
                 for (int rg = 0; rg < (d >> 2); rg++) {  /* down 输出行按 4 行组 */
@@ -19801,12 +19873,30 @@ static void moe_ep_down_band(const MoeEpGeom *G, int l, int e,
 
 /* 确定性 router 选路（与生产路径 st_moe_ffn_sparse_q4 同码同序）：
  * logits = router·x → top-k（同分取小索引）→ 归一 softmax。 */
+#if ST_HAVE_RVV
+typedef struct { const float *weights, *x; float *logits; int dim; } moe_router_rows;
+
+static void moe_router_row(void *arg, int e) {
+    const moe_router_rows *rows = arg;
+    const float *w = rows->weights + (size_t)e * rows->dim;
+    float sum = 0.0f;
+    for (int i = 0; i < rows->dim; i++) sum += w[i] * rows->x[i];
+    rows->logits[e] = sum;
+}
+#endif
+
 static void moe_ep_router(const STModelWeights *w, int l, const float *x_ffn,
                           int *sel, float *pr) {
     const STModelConfig *c = &w->cfg;
     int ne = c->n_experts, tk = c->top_k, d = c->dim;
     const float *router = w->moe_router + (size_t)l * ne * d;
     float lg[4096];
+#if ST_HAVE_RVV
+    if (ne == 128 && d == 2048 && vllm_tp_worker_id() < 0 && vllm_tp_threads() > 1) {
+        moe_router_rows rows = {router, x_ffn, lg, d};
+        vllm_tp_parfor(0, ne, moe_router_row, &rows);
+    } else
+#endif
     for (int e = 0; e < ne; e++) {
         const float *rw = router + (size_t)e * d;
         float s = 0.0f;
@@ -20824,9 +20914,444 @@ static int st_moe_ep_forward_ffn(const STModelWeights *w, int l,
 }
 
 /* FFN 统一派发：EP 会话活跃则走 EP，否则原单机路径（行为完全不变）。 */
+#if ST_HAVE_RVV
+/* Each GU job owns four same-expert slots or one remainder slot. */
+typedef struct {
+    const STModelWeights *w;
+    const float *x;
+    int layer;
+    int (*sel)[8];
+    float (*pr)[8];
+} moe_router_batch;
+
+static void moe_router_token(void *arg, int t) {
+    const moe_router_batch *batch = arg;
+    moe_ep_router(batch->w, batch->layer, batch->x + (size_t)t * 2048,
+                  batch->sel[t], batch->pr[t]);
+}
+
+typedef struct {
+    rv_q4_bt_ctx gate, up;
+    int count;
+} rv_moe_gu_job;
+
+typedef struct {
+    rv_moe_gu_job *jobs;
+    int chunks, lanes;
+} rv_moe_gu_work;
+
+static void rv_moe_gu_worker(void *arg, int index) {
+    rv_moe_gu_work *work = arg;
+    rv_moe_gu_job *job = work->jobs + index / work->chunks;
+    const int chunk = index % work->chunks;
+    if (job->count == 4) {
+        rv_q4_bt4_worker(&job->gate, chunk);
+        rv_q4_bt4_worker(&job->up, chunk);
+    } else {
+        rv_q4_gu_ctx gu = { job->gate.w, job->up.w, job->gate.x[0], job->gate.out[0],
+                            job->up.out[0], job->gate.rows, job->gate.nblk };
+        rv_q4_gu_worker(&gu, chunk);
+    }
+    const int first = chunk * work->lanes * 4;
+    int end = first + work->lanes * 4;
+    if (end > job->gate.rows) end = job->gate.rows;
+    for (int n = 0; n < job->count; n++) {
+        float *a = job->gate.out[n];
+        for (int i = first; i < end; i++)
+            a[i] = (a[i] / (1.0f + expf(-a[i]))) * job->up.out[n][i];
+    }
+}
+
+typedef struct {
+    rv_down_ctx *slots;
+    int groups, tk;
+} rv_moe_dn_work;
+
+static void rv_moe_dn_worker(void *arg, int index) {
+    rv_moe_dn_work *work = arg;
+    rv_down_ctx *slots = work->slots + (index / work->groups) * work->tk;
+    const int group = index % work->groups;
+    for (int j = 0; j < work->tk; j++) rv_down_worker(slots + j, group);
+}
+
+typedef struct { int first, second; } rv_down_pair;
+
+typedef struct {
+    const rv_down_ctx *slots;
+    const rv_down_pair *pairs;
+    float *dots;
+    int dim, groups;
+} rv_down_pair_work;
+
+static void rv_down_pair_worker(void *arg, int index) {
+    const rv_down_pair_work *work = arg;
+    const rv_down_pair pair = work->pairs[index / work->groups];
+    const int rg = index % work->groups;
+    float *out = work->dots + (size_t)pair.first * work->dim + 4 * rg;
+    if (pair.second >= 0) {
+        float *out2 = work->dots + (size_t)pair.second * work->dim + 4 * rg;
+        rv_down_slots(work->slots + pair.first, work->slots + pair.second, rg, out, out2);
+    } else {
+        rv_down_slots(work->slots + pair.first, NULL, rg, out, NULL);
+    }
+}
+
+static void rv_down_merge(const rv_down_ctx *slots, const float *dots, int d, int tk, int nb) {
+    for (int t = 0; t < nb; t++) {
+        for (int i = 0; i < d;) {
+            size_t vl = __riscv_vsetvl_e32m4(d - i);
+            vfloat32m4_t sum = __riscv_vfmv_v_f_f32m4(0, vl);
+            for (int j = 0; j < tk; j++) {
+                vfloat32m4_t dot = __riscv_vle32_v_f32m4(dots + (size_t)(t * tk + j) * d + i, vl);
+                sum = __riscv_vfadd_vv_f32m4(sum, __riscv_vfmul_vf_f32m4(dot, slots[t * tk + j].p, vl), vl);
+            }
+            __riscv_vse32_v_f32m4(slots[t * tk].y + i, sum, vl);
+            i += (int)vl;
+        }
+    }
+}
+
+static int rv_moe_q4_batch(const STModelWeights *w, int l, int nb, const float *x, float *y) {
+    const int ne = w->cfg.n_experts, tk = w->cfg.top_k, d = w->cfg.dim, ff = w->cfg.ffn_dim;
+    if (nb > 32) {
+        for (int t = 0; t < nb; t += 32) {
+            const int count = nb - t < 32 ? nb - t : 32;
+            if (rv_moe_q4_batch(w, l, count, x + (size_t)t * d, y + (size_t)t * d)) continue;
+            if (t == 0) return 0;
+            for (int i = t; i < nb; i++)
+                st_moe_ffn_sparse_q4(w, l, x + (size_t)i * d, y + (size_t)i * d);
+            break;
+        }
+        return 1;
+    }
+    if (nb < 1 || ne != 128 || tk != 8 || d != 2048 || ff != ne * 768 ||
+        g_moe_ep_rt || !w->moe_router || !w->q4_gate_weight || !w->q4_up_weight || !w->q4_down_weight ||
+        w->q4_gate_layout != 1 || w->q4_up_layout != 1 || w->q4_down_layout != 1 ||
+        !rv_q4_rvv_on() || !moe_q8_par_ok() || vllm_tp_threads() <= 1 ||
+        dn_ec_env() || dn_d2_env() || gu_lane_ready(w) || dn_lane_ready(w) ||
+        g_moe_heat_on || moe_prof_enabled() || getenv("VLLM_XL_PROBE") || getenv("VLLM_MOE_DUMP") ||
+        getenv("VLLM_EW_PREFETCH") || getenv("VLLM_SA")) return 0;
+    const int ef = ff / ne, ns = nb * tk, lanes = rv_q4_lanes();
+    const size_t layer = Q4_BYTES((size_t)st_ffn_q4_layer_off(w, l) * ff * d);
+    const size_t expert = Q4_BYTES((size_t)ef * d);
+    float *a = malloc(2 * (size_t)ns * ef * sizeof(float));
+    rv_moe_gu_job *jobs = calloc(ns, sizeof(*jobs));
+    if (!a || !jobs) { free(a); free(jobs); return 0; }
+    rv_down_ctx dn[32 * 8];
+    int head[128], next[32 * 8], count[128] = {0};
+    for (int e = 0; e < ne; e++) head[e] = -1;
+    int selected[32][8];
+    float probabilities[32][8];
+    moe_router_batch batch = {w, x, l, selected, probabilities};
+    if (nb > 1 && vllm_tp_worker_id() < 0)
+        vllm_tp_parfor(0, nb, moe_router_token, &batch);
+    else
+        for (int t = 0; t < nb; t++) moe_router_token(&batch, t);
+    for (int t = 0; t < nb; t++) {
+        int *sel = selected[t]; float *pr = probabilities[t];
+        for (int j = 0; j < tk; j++) if (sel[j] < 0) { free(jobs); free(a); return 0; }
+        moe_route_trace(l, w->cfg.n_layers, tk, sel, pr);
+        for (int j = 0; j < tk; j++) {
+            const int slot = t * tk + j, e = sel[j];
+            next[slot] = head[e]; head[e] = slot; count[e]++;
+            dn[slot] = (rv_down_ctx){ w->q4_down_weight + layer + (size_t)e * (ef / 32) * 72,
+                (size_t)(ff / 32) * 72, ef / 32, a + (size_t)slot * ef, pr[j], y + (size_t)t * d };
+        }
+    }
+    rv_down_pair pairs[32 * 8];
+    int npairs = 0;
+    if (nb > 1) {
+        for (int e = 0; e < ne; e++) {
+            for (int first = head[e]; first >= 0;) {
+                int second = next[first];
+                pairs[npairs++] = (rv_down_pair){first, second};
+                first = second >= 0 ? next[second] : -1;
+            }
+        }
+    }
+    int njobs = 0;
+    for (int e = 0; e < ne; e++) while (count[e]) {
+        rv_moe_gu_job *job = jobs + njobs++;
+        job->count = count[e] >= 4 ? 4 : 1;
+        job->gate.w = w->q4_gate_weight + layer + e * expert;
+        job->up.w = w->q4_up_weight + layer + e * expert;
+        job->gate.nblk = job->up.nblk = d / 32;
+        job->gate.rows = job->up.rows = ef;
+        for (int k = 0; k < job->count; k++) {
+            int slot = head[e]; head[e] = next[slot];
+            job->gate.x[k] = job->up.x[k] = x + (size_t)(slot / tk) * d;
+            job->gate.out[k] = a + (size_t)slot * ef;
+            job->up.out[k] = a + (size_t)(ns + slot) * ef;
+        }
+        count[e] -= job->count;
+    }
+    rv_moe_gu_work gu = {jobs, (ef / 4 + lanes - 1) / lanes, lanes};
+    vllm_tp_parfor(0, njobs * gu.chunks, rv_moe_gu_worker, &gu);
+    float *dots = npairs && npairs < ns ? malloc((size_t)ns * d * sizeof(float)) : NULL;
+    if (dots) {
+        rv_down_pair_work work = {dn, pairs, dots, d, d / 4};
+        vllm_tp_parfor(0, npairs * work.groups, rv_down_pair_worker, &work);
+        rv_down_merge(dn, dots, d, tk, nb);
+        free(dots);
+    } else {
+        memset(y, 0, (size_t)nb * d * sizeof(float));
+        rv_moe_dn_work down = {dn, d / 4, tk};
+        vllm_tp_parfor(0, nb * down.groups, rv_moe_dn_worker, &down);
+    }
+    free(jobs); free(a);
+    return 1;
+}
+#endif
+
+/* 标量参考：Q4_1 单行点积（逐位基准，RVV 版与其对拍）。 */
+static float q41_dot_scalar(const uint8_t *row, const float *x, int cols) {
+    float sum = 0.0f;
+    for (int k = 0; k < cols; k += 32, row += 20) {
+        float d = q2_f16(row), m = q2_f16(row + 2);
+        for (int j = 0; j < 32; j++) {
+            unsigned q = (row[4 + (j & 15)] >> (j >= 16 ? 4 : 0)) & 15;
+            sum += (d * q + m) * x[k + j];
+        }
+    }
+    return sum;
+}
+
+#if ST_HAVE_RVV
+/* RVV Q4_1 块内解量化点积：把 32 元素块（16B nibble + f16 d/m）向量化为
+ * (d*q + m)*x，再按标量同序左折归约。d/m 仍走 q2_f16（与标量逐位一致）；
+ * q∈[0,15] 经 i32 重解释→f32（有符号/无符号在此区间完全一致、精确）。
+ * 全程无 vfmacc / vfredusum（遵守 vllm_platform.h 手写内核纪律）。 */
+static float q41_dot_rvv(const uint8_t *row, const float *x, int cols) {
+    float sum = 0.0f;
+    float t[32];
+    uint32_t q[32];
+    for (int k = 0; k < cols; k += 32, row += 20) {
+        float d = q2_f16(row), m = q2_f16(row + 2);
+        for (int j = 0; j < 16; j++) {
+            uint8_t b = row[4 + j];
+            q[j]      = b & 0x0Fu;   /* 低半字节 → 元素 0..15 */
+            q[16 + j] = b >> 4;      /* 高半字节 → 元素 16..31 */
+        }
+        for (size_t j = 0; j < 32;) {
+            size_t vl = __riscv_vsetvl_e32m4(32 - j);
+            vuint32m4_t qu = __riscv_vle32_v_u32m4(q + j, vl);
+            vint32m4_t qi = __riscv_vreinterpret_v_u32m4_i32m4(qu);
+            vfloat32m4_t qf = __riscv_vfcvt_f_x_v_f32m4(qi, vl);
+            vfloat32m4_t xv = __riscv_vle32_v_f32m4(x + k + j, vl);
+            vfloat32m4_t v = __riscv_vfmul_vf_f32m4(qf, d, vl);
+            v = __riscv_vfadd_vf_f32m4(v, m, vl);
+            v = __riscv_vfmul_vv_f32m4(v, xv, vl);
+            __riscv_vse32_v_f32m4(t + j, v, vl);
+            j += vl;
+        }
+        for (int j = 0; j < 32; j++) sum += t[j];              /* 与标量同序左折 */
+    }
+    return sum;
+}
+#endif
+
+#if ST_HAVE_RVV
+static pthread_once_t q41_once = PTHREAD_ONCE_INIT;
+static int q41_rvv_on, q41_chk_on, q41_chk_done;
+static void q41_init_flags(void) {
+    const char *rvv = getenv("VLLM_Q41_RVV"), *chk = getenv("VLLM_Q41CHK");
+    q41_rvv_on = !(rvv && rvv[0] == '0');
+    q41_chk_on = chk && chk[0] == '1';
+}
+#endif
+
+static float q41_dot(const uint8_t *row, const float *x, int cols) {
+#if ST_HAVE_RVV
+    pthread_once(&q41_once, q41_init_flags);
+    if (q41_rvv_on && (cols % 32) == 0) {
+        float r = q41_dot_rvv(row, x, cols);
+        if (q41_chk_on && !__atomic_exchange_n(&q41_chk_done, 1, __ATOMIC_RELAXED)) {
+            float s = q41_dot_scalar(row, x, cols);
+            fprintf(stderr, "[Q41CHK] cols=%d max|RVV-scalar|=%.9g bit_mismatch=%d\n",
+                    cols, (double)fabsf(r - s), memcmp(&r, &s, sizeof r) != 0);
+        }
+        return r;
+    }
+#endif
+    return q41_dot_scalar(row, x, cols);
+}
+
+typedef struct {
+    const uint8_t *gate, *up, *down;
+    const float *x;
+    float *act, *y;
+    int dim, ef, tk, selected[64];
+    float prob[64];
+    size_t gu_stride, dn_stride;
+} Q41Work;
+
+static void q41_gate_up(void *arg, int i) {
+    Q41Work *p = arg;
+    int expert = p->selected[i / p->ef];
+    if (expert < 0) { p->act[i] = 0; return; }
+    size_t off = ((size_t)expert * p->ef + i % p->ef) * p->gu_stride;
+    float g = q41_dot(p->gate + off, p->x, p->dim);
+    float u = q41_dot(p->up + off, p->x, p->dim);
+    p->act[i] = silu_f(g) * u;
+}
+
+static void q41_down(void *arg, int row) {
+    Q41Work *p = arg;
+    const uint8_t *base = p->down + (size_t)row * p->dn_stride;
+    float sum = 0;
+    for (int j = 0; j < p->tk; j++) {
+        if (p->selected[j] < 0) continue;
+        size_t col = (size_t)p->selected[j] * (p->ef / 32) * 20;
+        sum += p->prob[j] * q41_dot(base + col, p->act + (size_t)j * p->ef, p->ef);
+    }
+    p->y[row] = sum;
+}
+
+#if ST_HAVE_RVV
+typedef struct {
+    int expert, n, token[4], slot[4];
+} Q41Group;
+
+typedef struct {
+    Q41Work token[32];
+    Q41Group group[32 * 8];
+    int check, layer, first;
+} Q41Batch;
+
+static void q41_shared_dot(const uint8_t *row, const float *const x[], int n,
+                           int dim, float sum[4]) {
+    for (int k = 0; k < dim; k += 32, row += 20) {
+        float d = q2_f16(row), m = q2_f16(row + 2);
+        int32_t q[32];
+        for (int j = 0; j < 16; j++) {
+            unsigned b = row[4 + j];
+            q[j] = b & 15; q[j + 16] = b >> 4;
+        }
+        for (size_t j = 0; j < 32;) {
+            size_t vl = __riscv_vsetvl_e32m4(32 - j);
+            vfloat32m4_t weight = __riscv_vfcvt_f_x_v_f32m4(__riscv_vle32_v_i32m4(q + j, vl), vl);
+            weight = __riscv_vfadd_vf_f32m4(__riscv_vfmul_vf_f32m4(weight, d, vl), m, vl);
+            for (int t = 0; t < n; t++) {
+                float product[32];
+                vfloat32m4_t in = __riscv_vle32_v_f32m4(x[t] + k + j, vl);
+                __riscv_vse32_v_f32m4(product, __riscv_vfmul_vv_f32m4(weight, in, vl), vl);
+                for (size_t i = 0; i < vl; i++) sum[t] += product[i];
+            }
+            j += vl;
+        }
+    }
+}
+
+static void q41_shared_gu(void *arg, int index) {
+    Q41Batch *b = arg;
+    const Q41Work *p = b->token;
+    int row = index % p->ef;
+    const Q41Group *group = &b->group[index / p->ef];
+    size_t off = ((size_t)group->expert * p->ef + row) * p->gu_stride;
+    const float *x[4];
+    float g[4] = {0}, u[4] = {0};
+    for (int i = 0; i < group->n; i++) x[i] = p[group->token[i]].x;
+    q41_shared_dot(p->gate + off, x, group->n, p->dim, g);
+    q41_shared_dot(p->up + off, x, group->n, p->dim, u);
+    for (int i = 0; i < group->n; i++) {
+        int t = group->token[i], slot = group->slot[i];
+        float *act = p[t].act + slot * p->ef + row;
+        *act = silu_f(g[i]) * u[i];
+        if (b->check) {
+            float rg = q41_dot_scalar(p->gate + off, p[t].x, p->dim);
+            float ru = q41_dot_scalar(p->up + off, p[t].x, p->dim);
+            float ra = silu_f(rg) * ru;
+            int bg = memcmp(g+i, &rg, sizeof rg) != 0;
+            int bu = memcmp(u+i, &ru, sizeof ru) != 0;
+            int ba = memcmp(act, &ra, sizeof ra) != 0;
+            if (bg || bu || ba) {
+                fprintf(stderr, "[Q41_BATCH_CHECK] layer=%d token=%d slot=%d expert=%d row=%d mismatch gate/up/act=%d/%d/%d\n",
+                        b->layer, b->first+t, slot, group->expert, row, bg, bu, ba);
+                abort();
+            }
+        }
+    }
+}
+
+static int q41_env_one(const char *name) {
+    const char *value = getenv(name);
+    return value && !strcmp(value, "1");
+}
+
+static int rv_q41_batch(const STModelWeights *w, int l, int nb, const float *x, float *y) {
+    const STModelConfig *c = &w->cfg;
+    if (nb <= 1 || !q41_env_one("VLLM_Q41_BATCH") || c->dim != 2048 || c->moe_ffn != 768 ||
+        c->n_experts != 128 || c->top_k != 8 || c->ffn_dim != 128 * 768 ||
+        !w->moe_router || !w->q41_gate || !w->q41_up || !w->q41_down || g_moe_ep_rt) return 0;
+    /* Allocate before routing: on OOM caller replays the untouched batch. */
+    int cap = nb < 32 ? nb : 32;
+    float *act = malloc((size_t)cap * c->top_k * c->moe_ffn * sizeof(*act));
+    if (!act) return 0;
+    size_t gu = (size_t)c->dim / 32 * 20, dn = (size_t)c->ffn_dim / 32 * 20;
+    size_t layer = (size_t)l * c->ffn_dim * gu;
+    Q41Batch b;
+    b.layer = l; b.check = q41_env_one("VLLM_Q41_BATCH_CHECK");
+    int stats = q41_env_one("VLLM_Q41_BATCH_STATS");
+    for (int first = 0; first < nb;) {
+        int n = nb - first; if (n > cap) n = n == cap + 1 ? cap - 1 : cap;
+        int last[128], ng = 0;
+        for (int e = 0; e < 128; e++) last[e] = -1;
+        b.first = first;
+        for (int t = 0; t < n; t++) {
+            Q41Work *p = b.token + t;
+            p->dim = c->dim; p->ef = c->moe_ffn; p->tk = c->top_k;
+            p->gate = w->q41_gate + layer; p->up = w->q41_up + layer; p->down = w->q41_down + layer;
+            p->gu_stride = gu; p->dn_stride = dn;
+            p->x = x + (size_t)(first+t) * p->dim; p->y = y + (size_t)(first+t) * p->dim;
+            p->act = act + (size_t)t * p->tk * p->ef;
+            moe_ep_router(w, l, p->x, p->selected, p->prob);
+            moe_route_trace(l, c->n_layers, p->tk, p->selected, p->prob);
+            for (int j = 0; j < p->tk; j++) {
+                int e = p->selected[j];
+                if (e < 0) { memset(p->act + j * p->ef, 0, p->ef * sizeof(*act)); continue; }
+                if (last[e] < 0 || b.group[last[e]].n == 4) {
+                    last[e] = ng++; b.group[last[e]].n = 0; b.group[last[e]].expert = e;
+                }
+                Q41Group *group = b.group + last[e];
+                group->token[group->n] = t; group->slot[group->n++] = j;
+            }
+        }
+        if (ng) vllm_tp_parfor(0, ng * c->moe_ffn, q41_shared_gu, &b);
+        for (int t = 0; t < n; t++) vllm_tp_parfor(0, c->dim, q41_down, b.token + t);
+        if (stats) {
+            int h[5] = {0};
+            for (int i = 0; i < ng; i++) h[b.group[i].n]++;
+            fprintf(stderr, "[Q41_BATCH] layer=%d first=%d tokens=%d groups1/2/3/4=%d/%d/%d/%d shared_slots=%d check=%d\n",
+                    l, first, n, h[1], h[2], h[3], h[4], 2*h[2]+3*h[3]+4*h[4], b.check);
+        }
+        first += n;
+    }
+    free(act);
+    return 1;
+}
+#endif
+
 static void moe_ffn_dispatch(const STModelWeights *w, int l,
-                             const float *x_ffn, float *y) {
+                             const float *x_ffn, float *y, float *scratch) {
+    if (w->q41_gate) {
+        Q41Work work = {.x=x_ffn, .act=scratch, .y=y, .dim=w->cfg.dim,
+                        .ef=w->cfg.moe_ffn, .tk=w->cfg.top_k};
+        work.gu_stride = (size_t)(work.dim / 32) * 20;
+        work.dn_stride = (size_t)(w->cfg.ffn_dim / 32) * 20;
+        size_t layer = (size_t)l * w->cfg.ffn_dim * work.gu_stride;
+        work.gate = w->q41_gate + layer;
+        work.up = w->q41_up + layer;
+        work.down = w->q41_down + layer;
+        moe_ep_router(w, l, x_ffn, work.selected, work.prob);
+        moe_route_trace(l, w->cfg.n_layers, work.tk, work.selected, work.prob);
+        vllm_tp_parfor(0, work.tk * work.ef, q41_gate_up, &work);
+        vllm_tp_parfor(0, work.dim, q41_down, &work);
+        return;
+    }
     if (st_moe_ep_forward_ffn(w, l, x_ffn, y) == 0) return;
+#if ST_HAVE_RVV
+    if (rv_moe_q4_batch(w, l, 1, x_ffn, y)) return;
+#endif
     st_moe_ffn_sparse(w, l, x_ffn, y);
 }
 
@@ -21288,7 +21813,7 @@ static void st_qwen_model_forward_impl(STQwenInferenceState *st, int token_id) {
             /* qwen3_moe 稀疏专家 FFN（router→top-k→softmax→加权聚合）。
              * 读取仅 top-k 专家的 q4 段（~6% 层权重）；残差在调用方加。 */
             if (prof) t0 = st_now_sec();
-            moe_ffn_dispatch(w, l, normed, st->k_buf);
+            moe_ffn_dispatch(w, l, normed, st->k_buf, st->q_buf);
             if (prof) t_gu += st_now_sec() - t0;
             if (moe_dump_at(l)) moe_l0_dump("S7_ffn_out", st->k_buf, d);
             const float *rs = st->attn_buf;
@@ -21784,10 +22309,12 @@ void st_qwen_model_forward_batch(STQwenInferenceState *const *sts,
             mdone = st_moe_ffn_sparse_q4_batch(w, l, nb, nrm, gb);
 #elif defined(__aarch64__) && defined(ST_HAVE_NEON) && !ST_ARCH_X86 && ST_NEON_DOTPROD
             mdone = st_moe_ffn_sparse_q4_batch_arm(w, l, nb, nrm, gb);
+#elif ST_HAVE_RVV
+            mdone = w->q41_gate ? rv_q41_batch(w, l, nb, nrm, gb) : rv_moe_q4_batch(w, l, nb, nrm, gb);
 #endif
             if (!mdone) {
                 for (int r = 0; r < nb; r++)
-                    moe_ffn_dispatch(w, l, nrm + (size_t)r * d, gb + (size_t)r * d);
+                    moe_ffn_dispatch(w, l, nrm + (size_t)r * d, gb + (size_t)r * d, ub);
             }
             for (int r = 0; r < nb; r++) {
                 float *hb = h_batch + (size_t)r * d;
@@ -23141,11 +23668,13 @@ int st_qwen_model_prefill_batch(STQwenInferenceState *st,
                 mdone = st_moe_ffn_sparse_q4_batch(w, l, nb, nrm, qb);
 #elif defined(__aarch64__) && defined(ST_HAVE_NEON) && !ST_ARCH_X86 && ST_NEON_DOTPROD
                 mdone = st_moe_ffn_sparse_q4_batch_arm(w, l, nb, nrm, qb);
+#elif ST_HAVE_RVV
+                mdone = w->q41_gate ? rv_q41_batch(w, l, nb, nrm, qb) : rv_moe_q4_batch(w, l, nb, nrm, qb);
 #endif
                 if (!mdone) {
                     for (int t = 0; t < nb; t++) {
                         float *o = qb + (size_t)t * d;
-                        moe_ffn_dispatch(w, l, nrm + (size_t)t * d, o);
+                        moe_ffn_dispatch(w, l, nrm + (size_t)t * d, o, kb);
                     }
                 }
                 for (int t = 0; t < nb; t++) {
@@ -23753,6 +24282,10 @@ int st_qwen_model_multimodal_prefill_ex(
 {
     sparse_model_reject("multimodal/prefix prefill is unsupported");
     STModelWeights *w = &st->weights;
+    if (w->q41_gate) {
+        fprintf(stderr, "[MM] Q4_1 experts require the text prefill entry point\n");
+        return -1;
+    }
     int d  = st->cfg.dim;
     int nl = w->n_layers_allocated;
     int nh = st->cfg.n_heads;

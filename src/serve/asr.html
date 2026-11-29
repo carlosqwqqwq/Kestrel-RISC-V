@@ -1,0 +1,696 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>语音识别 · Kestrel 管理</title>
+<style>
+:root{color-scheme:dark;--bg:#0e131a;--panel:#161d27;--line:#2a3648;--text:#d7e0ea;--muted:#a1b1c4;--accent:#69b0ff}*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.55 "Microsoft YaHei",system-ui,sans-serif}.wrap{width:min(1080px,calc(100% - 36px));margin:auto}nav{background:var(--panel);border-bottom:1px solid var(--line)}nav .wrap,header,.actions,.title{display:flex;align-items:center;gap:10px;flex-wrap:wrap}nav .wrap,header,.title{justify-content:space-between}nav .wrap{padding:12px 0}header{margin:24px 0 14px}h1,h2,h3,p{margin:0}h1{font-size:clamp(24px,4vw,34px)}h2{font:600 22px/1.3 Consolas,monospace}h3{font-size:16px}p,.hint,label,.status{color:var(--muted)}a{color:var(--accent);text-underline-offset:3px}section{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:clamp(14px,2.4vw,24px);margin-bottom:16px}section>p{margin:6px 0}.title a,.hint,.status,summary{font-size:14px}.workspace{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(220px,1fr);gap:24px;border-top:1px solid var(--line);margin-top:14px;padding-top:14px}.test{border-left:1px solid var(--line);padding-left:22px}label{display:block;font-size:14px;margin:7px 0}input,button{font:inherit;color:var(--text);border:1px solid #44556b;border-radius:6px}input{display:block;width:100%;background:var(--bg);padding:8px;margin-top:4px;font-family:Consolas,monospace}button{background:#233044;padding:6px 12px;cursor:pointer}button:enabled:hover{border-color:var(--accent)}button:disabled{opacity:.5;cursor:default}.primary{background:#174a7e}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.actions{margin-top:10px}.hint,.status{margin:6px 0}summary{cursor:pointer;color:var(--accent)}details{margin:8px 0}code,output{overflow-wrap:anywhere}output{display:block;white-space:pre-wrap;margin-top:6px}output:empty{margin:0}[data-error="true"]{color:#ffa5a5}
+@media(max-width:680px){.wrap{width:calc(100% - 24px)}.workspace{grid-template-columns:minmax(0,1fr);gap:14px}.test{border:0;border-top:1px solid var(--line);padding:12px 0 0}.actions{gap:7px}}
+fieldset{border:0;padding:0;min-width:0;margin:0}select,textarea{display:block;width:100%;margin-top:4px;padding:8px;border:1px solid #44556b;border-radius:6px;background:var(--bg);color:var(--text);font:inherit}textarea{resize:vertical;font-family:Consolas,monospace}
+.record{touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}.record[aria-pressed="true"]{background:#77372f}
+</style>
+</head>
+<body>
+<nav><div class="wrap"><strong>Kestrel 管理</strong><a href="/admin/">返回管理页</a></div></nav>
+<main class="wrap">
+<header><div><h1>语音识别</h1><p>配置识别模型，使用麦克风或 WAV 测试中文语音识别。</p></div><button id="refresh">刷新配置</button></header>
+<p id="notice" class="status" role="status"></p>
+<section id="tts"><h2>中英语音合成测试</h2>
+<form id="sano-form"><fieldset disabled><legend>Sano 中文语音设置</legend>
+<label>中文合成引擎<select name="sano_tts_enabled"><option value="true">启用 Sano</option><option value="false">停用 Sano</option></select></label>
+<label>语速倍率（0.5 至 2）<input name="sano_tts_speed" type="number" min="0.5" max="2" step="any" required></label>
+<label>逻辑 CPU 编号（-1 为自动）<input name="sano_tts_cpu" type="number" min="-1" step="1" required></label>
+<button type="submit">保存 Sano 设置</button></fieldset><output role="status"></output></form>
+<label>声音输出<select id="tts-output"><option value="browser">本地浏览器</option><option value="board">远程 K1 声音输出</option></select></label>
+<form id="tts-form"><label for="tts-text">朗读文字（最多 120 个字符）</label><input id="tts-text" value="当前温度是23度。" required maxlength="120">
+<div class="actions"><button class="primary" type="submit">合成并播放</button><button id="tts-stop" type="button" disabled>停止</button><span id="tts-status" class="status" role="status"></span></div></form></section>
+<section id="wake"><h2>语音监听唤醒词</h2>
+<p>Paraformer 与 Audio8 共用此设置。语音监听程序需读取与管理服务相同的配置文件，保存后在下次启动语音监听时生效。下方 WAV 试识别始终直接转写音频。</p>
+<label>唤醒词<input name="asr_wake_word" pattern="[\u4E00-\u9FFF]{2,12}" placeholder="例如：小助手" aria-describedby="wake-help" disabled></label>
+<p class="hint" id="wake-help">请输入由 2 至 12 个基本汉字组成的常用词，留空并保存可恢复原语音词表。</p>
+<div class="actions"><button class="save primary" disabled>保存唤醒词</button><span class="state hint"></span></div><output class="feedback" role="status"></output></section>
+<section id="listener"><h2>唤醒后识别</h2>
+<p>请通过本机 localhost 或 127.0.0.1 保存。下次启动监听时生效，留空的参数沿用监听配置。</p>
+<form id="listener-form"><fieldset disabled><label>识别后端<select name="asr_listen_backend"><option value="">继承监听配置</option><option value="zipformer">Zipformer</option><option value="paraformer">Paraformer</option><option value="audio8">Audio8</option></select></label>
+<p class="hint">切换到另一离线后端前，请在下方保存该后端的模型资源，并在本机监听配置中设置 paraformer_cli 或 audio8_cli 的绝对路径，也可使用 KESTREL_PARAFORMER_BIN 或 KESTREL_AUDIO8_BIN。</p>
+<p>选择 Zipformer 后，下次启动板端监听，唤醒后即可边说边识别。端点静音秒数决定停说多久后收句。</p>
+<details><summary>Zipformer 流式模型参数</summary>
+<p class="hint">K1 单条 5.55 秒普通话样音回放（14M 模型、2 线程、每块 100 毫秒）：从估计开口到首次识别出“欢迎”约 0.62 秒。尾静音设为 1.2、0.8、0.6 秒时，从估计停说到确认整句分别约 1.49、1.19、0.89 秒。起止点按音频能量估算，这些数据仅供板端监听调参参考。</p>
+<label>桥接动态库<input name="asr_zipformer_bridge"></label><label>Encoder<input name="asr_zipformer_encoder"></label><label>Decoder<input name="asr_zipformer_decoder"></label><label>Joiner<input name="asr_zipformer_joiner"></label><label>Tokens<input name="asr_zipformer_tokens"></label>
+<label>线程数<input name="asr_zipformer_threads" type="number" min="1" max="2147483647" placeholder="继承监听配置"></label>
+<label>端点静音秒数<input name="asr_zipformer_endpoint_s" type="number" min="0" step="any" placeholder="例如 0.8"></label></details>
+<label>指令到回复 WAV 的 JSON 映射<textarea name="asr_reply_wavs_json" rows="3" placeholder='{"你好":"/audio/hello.wav"}'></textarea></label><p class="hint">留空沿用监听配置，填入 {} 停用回复映射。</p>
+<button class="primary">保存监听设置</button></fieldset><output role="status"></output></form></section>
+<fieldset id="capture-settings"><legend>网页录音测试</legend><p>Zipformer 使用 K1 麦克风实时识别。Paraformer 和 Audio8 可使用任一录音来源，松开后转写整段录音，也可上传 WAV。</p><label>录音来源<select id="record-source"><option value="browser">浏览器本地麦克风</option><option value="board">远程 K1 服务端设备</option></select></label><div id="board-options" hidden><label>ALSA 采集设备<select id="board-device"></select></label><button id="refresh-devices">刷新设备</button><output id="device-status" role="status"></output></div></fieldset>
+<section id="zipformer"><h2>Zipformer 实时识别测试</h2>
+<p id="zip-help">对着 K1 麦克风说中文，文字会随语音更新。松开按钮或停顿至端点即可收句，按 Esc 取消。也可聚焦按钮后按住空格或 Enter。</p>
+<div class="actions"><button id="zip-switch">切换到 K1 麦克风</button><button id="zip-record" class="primary record" aria-describedby="zip-help" disabled>按住说话</button><span id="zip-status" class="status" role="status"></span></div>
+<output id="zip-text" aria-label="识别文字"></output></section>
+<section id="paraformer"><div class="title"><h2>Paraformer</h2><a href="https://modelscope.cn/models/iic/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-online">ModelScope · iic 模型卡</a></div>
+<p>FunASR 中文普通话流式模型，支持 16 kHz 输入，采用非自回归并行解码。模型卡标注 Apache License 2.0。</p>
+<div class="workspace"><div><h3>模型路径</h3>
+<label>VQF 权重文件<input name="asr_paraformer_vqf" placeholder="转换后生成的 .vqf 文件" spellcheck="false" disabled></label>
+<details><summary>原始模型目录与转换方法</summary><p class="hint">工作区中的原始目录为 <code>../modls/iic--speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-online</code>。目录内有 model.pt、config.yaml、tokens.json 和 am.mvn。已有 VQF 时可直接填写其路径。</p><p class="hint">在 kestrel_vllm_riscv 目录运行以下命令，将占位路径换成实际路径，再把生成的 VQF 文件路径填入上方。</p><code>python tools/asr/paraformer_to_vqf.py --model "原始模型目录" --out "目标文件.vqf" --check</code></details>
+<div class="actions"><button class="save primary" disabled>保存 Paraformer 配置</button><span class="state hint"></span></div><output class="feedback" role="status"></output></div>
+<div class="test"><h3>试识别</h3><label>中文语音 · 单声道 16 kHz PCM16 WAV<input type="file" accept=".wav,audio/wav"></label><button class="run" disabled>识别 WAV</button><output class="result" role="status"></output></div></div></section>
+<section id="audio8"><div class="title"><h2>Audio8-ASR-0.1B</h2><a href="https://modelscope.cn/models/Edge0/Audio8-ASR-0.1B-onnx-runtime">ModelScope · Edge0 模型卡</a></div>
+<p>支持英语、中文、粤语、法语、日语、德语和韩语。模型采用 CC BY-NC 4.0，使用时须署名，仅限非商业用途。</p>
+<div class="workspace"><div><h3>权重与配套资源</h3><p class="hint">建议路径以服务从 kestrel_vllm_riscv 目录启动为例。其他部署目录请填写服务器可读路径。</p>
+<div class="actions"><button data-preset="f32" disabled>填入 F32 全精度路径</button><button data-preset="w8" disabled>填入 W8 量化路径</button></div>
+<label>VQF 权重文件<input name="asr_audio8_vqf" spellcheck="false" disabled></label>
+<label>张量映射文件（.map）<input name="asr_audio8_map" spellcheck="false" disabled></label>
+<label>音频前端资源文件（.assets）<input name="asr_audio8_assets" spellcheck="false" disabled></label>
+<div class="actions"><button class="save primary" disabled>保存 Audio8 配置</button><span class="state hint"></span></div><output class="feedback" role="status"></output></div>
+<div class="test"><h3>试识别</h3><label>多语言语音 · PCM16 WAV<input type="file" accept=".wav,audio/wav"></label><p class="hint">支持多声道，自动混为单声道并重采样至 16 kHz。超过 30 秒时识别前 30 秒。</p><button class="run" disabled>识别 WAV</button><output class="result" role="status"></output></div></div></section>
+</main>
+<script>
+'use strict';
+const ttsForm = document.querySelector('#tts-form'), ttsStop = document.querySelector('#tts-stop');
+const ttsStatus = document.querySelector('#tts-status'), ttsOutput = document.querySelector('#tts-output');
+const ttsKey = 'kestrel.tts.output';
+try { if (localStorage.getItem(ttsKey) === 'board') ttsOutput.value = 'board'; } catch {}
+ttsOutput.onchange = () => {
+  message(ttsStatus, '');
+  try { localStorage.setItem(ttsKey, ttsOutput.value); } catch {}
+};
+let ttsRequest, ttsAudio;
+function stopTts() {
+  ttsRequest?.abort();
+  if (ttsAudio && ttsAudio.state !== 'closed') ttsAudio.close().catch(() => {});
+}
+ttsStop.onclick = stopTts;
+window.addEventListener('pagehide', stopTts);
+async function* ttsFrames(reader) {
+  let buf = new Uint8Array(0);
+  try {
+    while (true) {
+      const {value, done} = await reader.read();
+      if (done) throw new Error('音频流提前中断。');
+      const joined = new Uint8Array(buf.length + value.length);
+      joined.set(buf); joined.set(value, buf.length);
+      buf = joined;
+      while (buf.length >= 5) {
+        const n = new DataView(buf.buffer, buf.byteOffset).getUint32(1, true);
+        if (n > 4096) throw new Error('音频帧长度异常。');
+        if (buf.length < 5+n) break;
+        const type = String.fromCharCode(buf[0]);
+        yield [type, buf.subarray(5, 5+n)];
+        buf = buf.subarray(5+n);
+        if (type === 'D') return;
+      }
+    }
+  } finally { reader.releaseLock(); }
+}
+ttsForm.onsubmit = async event => {
+  event.preventDefault();
+  if (ttsRequest) return;
+  const text = document.querySelector('#tts-text').value.trim();
+  if (!text) { message(ttsStatus, '请输入要朗读的文字。', true); return; }
+  const button = ttsForm.querySelector('button'), board = ttsOutput.value === 'board';
+  ttsRequest = new AbortController();
+  const signal = ttsRequest.signal;
+  button.disabled = ttsOutput.disabled = true; ttsStop.disabled = false;
+  let next = 0, rate = 0, first, generated, hit = false;
+  const wait = () => new Promise(resolve => setTimeout(resolve, 25));
+  message(ttsStatus, '正在等待第一段语音…');
+  try {
+    if (!board) { ttsAudio = new AudioContext(); await ttsAudio.resume(); }
+    const response = await fetch('/admin/api/asr/test/tts/stream' + (board ? '/play' : ''), {method:'POST', body:text, signal});
+    if (!response.ok) await parseReply(response);
+    for await (const [type, data] of ttsFrames(response.body.getReader())) {
+      signal.throwIfAborted();
+      const view = new DataView(data.buffer, data.byteOffset, data.length);
+      if (type === 'R') rate = view.getUint32(0, true);
+      else if (type === 'F') {
+        first = view.getUint32(0, true);
+        hit = data.length >= 5 && data[4] === 1;
+        if (board) message(ttsStatus, `${hit ? '缓存命中' : '实时合成'}，正在送往 K1 默认 ALSA 输出。`);
+      } else if (type === 'G') generated = view.getUint32(0, true);
+      else if (type === 'E') throw new Error(new TextDecoder().decode(data));
+      else if (type === 'P' && !board && rate >= 8000 && rate <= 48000 && data.length && !(data.length % 2)) {
+        while (next - ttsAudio.currentTime > 0.5) { signal.throwIfAborted(); await wait(); }
+        const buffer = ttsAudio.createBuffer(1, data.length / 2, rate), samples = buffer.getChannelData(0);
+        for (let i = 0; i < samples.length; ++i) samples[i] = view.getInt16(i*2, true)/32768;
+        const source = ttsAudio.createBufferSource(); source.buffer = buffer; source.connect(ttsAudio.destination);
+        if (!next) message(ttsStatus, '正在浏览器流式播放…');
+        next = Math.max(next, ttsAudio.currentTime + 0.015);
+        source.start(next); next += buffer.duration;
+      } else if (type !== 'D') throw new Error('无法解析音频流。');
+    }
+    if (generated === undefined || first === undefined) throw new Error('缺少合成完成确认。');
+    while (!board && ttsAudio.currentTime < next) { signal.throwIfAborted(); await wait(); }
+    signal.throwIfAborted();
+    message(ttsStatus, `${board ? 'K1 默认 ALSA 设备' : '浏览器'}播放完成。${hit ? '缓存命中' : '实时合成'}，板端首段 PCM ${first} ms${hit ? '' : `，全部合成 ${generated} ms`}。`);
+  } catch (err) { message(ttsStatus, signal.aborted ? '已停止。' : `播放失败。${err.message}`, !signal.aborted); }
+  finally {
+    stopTts(); ttsAudio = ttsRequest = null;
+    button.disabled = ttsOutput.disabled = false; ttsStop.disabled = true;
+  }
+};
+const refresh = document.querySelector('#refresh');
+const notice = document.querySelector('#notice');
+const listener = document.querySelector('#listener-form');
+const listenerUrl = '/admin/api/asr/listen';
+const listenerSaved = {};
+const listenerFields = Array.from(listener.querySelectorAll('[name]'));
+const listenerState = listener.querySelector('output');
+let listenerDirty = false, listenerBusy = false;
+listener.oninput = () => { listenerDirty = true; message(listenerState, '有未保存修改'); };
+async function loadListener() {
+  if (listenerBusy) return;
+  listenerBusy = true;
+  try {
+    const data = await request(listenerUrl, {cache:'no-store'});
+    for (const field of listenerFields) {
+      const value = String(data[field.name] ?? '');
+      if (!(field.name in listenerSaved) || field.value === listenerSaved[field.name]) field.value = value;
+      listenerSaved[field.name] = value;
+    }
+    listenerDirty = listenerFields.some(f => f.value !== listenerSaved[f.name]);
+    listener.querySelector('fieldset').disabled = false;
+    message(listenerState, listenerDirty ? '已刷新，未保存的修改已保留。' : '已读取监听设置。');
+  } catch (err) { message(listenerState, err.message, true); }
+  finally { listenerBusy = false; }
+}
+listener.onsubmit = async event => {
+  event.preventDefault();
+  if (listenerBusy) return;
+  listenerBusy = true;
+  const group = listener.querySelector('fieldset');
+  try {
+    const data = {};
+    for (const field of listenerFields) {
+      if (field.value === listenerSaved[field.name]) continue;
+      const value = field.value.trim();
+      if (field.type === 'number' && value && !(Number(value) > 0)) throw new Error('请输入大于零的数值。');
+      if (field.name === 'asr_reply_wavs_json' && value) {
+        const map = JSON.parse(value);
+        if (!map || typeof map !== 'object' || Array.isArray(map) || Object.entries(map).some(([k,v]) => !k.trim() || typeof v !== 'string' || !v.trim())) throw new Error('回复映射须使用非空指令和 WAV 路径。');
+      }
+      data[field.name] = field.type === 'number' ? (value ? Number(value) : null) : value;
+    }
+    group.disabled = true;
+    await request(listenerUrl, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)});
+    for (const field of listenerFields) {
+      if (field.name in data) field.value = listenerSaved[field.name] = String(data[field.name] ?? '');
+    }
+    listenerDirty = false;
+    message(listenerState, '已保存，下次启动监听时生效。');
+  } catch (err) { message(listenerState, `保存失败。${err.message}`, true); }
+  finally { group.disabled = false; listenerBusy = false; }
+};
+const models = Array.from(document.querySelectorAll('#wake, #paraformer, #audio8'), root => ({
+  root, fields: Array.from(root.querySelectorAll('input[name]')), saved: {},
+  file: root.querySelector('input[type=file]'), saving: false, testing: false, uncertain: false
+}));
+let initialized = false, refreshing = false, capture = null;
+const recordSeconds = 30;
+const OfflineContext = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+const source = document.querySelector('#record-source'), device = document.querySelector('#board-device');
+const captureUrl = '/admin/api/asr/record/';
+const zip = {record:document.querySelector('#zip-record')};
+const zipSwitch = document.querySelector('#zip-switch'), zipStatus = document.querySelector('#zip-status');
+const zipText = document.querySelector('#zip-text');
+zipSwitch.onclick = () => { source.value = 'board'; source.onchange(); device.focus(); };
+let loadingDevices = false;
+async function loadDevices() {
+  if (loadingDevices) return;
+  const previous = device.value, status = document.querySelector('#device-status');
+  loadingDevices = true; device.replaceChildren(); render();
+  message(status, '正在读取 K1 采集设备…');
+  try {
+    const {devices} = await request(captureUrl + 'devices', {cache:'no-store'});
+    if (!Array.isArray(devices) || devices.some(d => !d || typeof d.id !== 'string' || !d.id.trim() || typeof d.label !== 'string')) throw new Error('服务返回的采集设备列表无效，请刷新设备。');
+    for (const d of devices) device.add(new Option(d.label.trim() || d.id, d.id));
+    const preferred = devices.find(d => d.id === previous) || devices.find(d => /\bUSB\b/i.test(d.label));
+    if (preferred) device.value = preferred.id;
+    message(status, devices.length ? '' : '未发现采集设备。');
+  } catch (err) { message(status, err.message, true); }
+  finally { loadingDevices = false; render(); }
+}
+source.onchange = () => {
+  const board = source.value === 'board';
+  document.querySelector('#board-options').hidden = !board;
+  if (board) loadDevices();
+  render();
+};
+document.querySelector('#refresh-devices').onclick = loadDevices;
+const micHint = !window.isSecureContext ? '浏览器麦克风需要 HTTPS 或 localhost。也可选择服务器录音或上传 WAV。' :
+  !navigator.mediaDevices?.getUserMedia || !window.MediaRecorder || !OfflineContext ? '此浏览器无法录音，请选择服务器录音或上传 WAV。' : '';
+function message(node, text, error = false) {
+  node.textContent = text;
+  node.dataset.error = String(error);
+}
+function changes(m) {
+  return Object.fromEntries(m.fields.filter(f => f.value !== m.saved[f.name]).map(f => [f.name, f.value]));
+}
+function render() {
+  const board = source.value === 'board', zipActive = capture?.model === zip;
+  zipSwitch.hidden = board;
+  zipSwitch.disabled = !!capture;
+  zip.record.disabled = !zipActive && (!board || !device.value || !!capture || models.some(m => m.testing));
+  zip.record.setAttribute('aria-pressed', String(zipActive && !capture.end));
+  refresh.disabled = refreshing || !!capture || models.some(m => m.saving || m.testing);
+  for (const m of models) {
+    const dirty = Object.keys(changes(m)).length > 0;
+    const complete = m.fields.every(f => m.saved[f.name]?.trim());
+    const holding = capture?.model === m;
+    const busy = refreshing || m.saving || m.testing || holding || !initialized;
+    for (const f of m.fields) f.disabled = !initialized || holding;
+    m.root.querySelectorAll('[data-preset]').forEach(b => b.disabled = !initialized || holding);
+    m.root.querySelector('.save').disabled = busy || !dirty || m.uncertain;
+    if (m.file) {
+      m.file.disabled = m.testing || holding;
+      document.querySelector('#capture-settings').disabled = !!capture;
+      document.querySelector('#refresh-devices').disabled = loadingDevices;
+      const board = source.value === 'board';
+      m.hint.textContent = (!board && micHint) || `按住按钮或聚焦后按住空格 / Enter，松开识别，Esc 取消。最长 ${recordSeconds} 秒，到时自动识别。`;
+      m.record.disabled = !holding && (!!capture || (board ? !device.value : !!micHint) || busy || m.uncertain || dirty || !complete);
+      m.record.setAttribute('aria-pressed', String(holding));
+      m.root.querySelector('.run').disabled = busy || m.uncertain || dirty || !complete || !m.file.files.length;
+    }
+    m.root.querySelector('.state').textContent = !initialized ? '' : m.saving ? '正在保存…' : m.uncertain ? '请刷新核对配置' : dirty ? '有未保存修改' : complete ? '已保存' : m.file ? '路径待配置' : '使用原语音词表';
+  }
+}
+async function parseReply(response) {
+  const text = await response.text();
+  let data;
+  try { data = JSON.parse(text); } catch { /* Some HTTP errors are plain text. */ }
+  if (!response.ok || !data || data.error || data.ok === false) {
+    const detail = data?.error?.message || data?.error || text.trim().slice(0, 240) || '响应体为空';
+    throw new Error(`${new URL(response.url).pathname}（HTTP ${response.status}） ${detail}`);
+  }
+  return data;
+}
+async function request(url, options) {
+  return parseReply(await fetch(url, options));
+}
+const sanoForm = document.querySelector('#sano-form');
+const sanoControls = sanoForm.querySelector('fieldset'), sanoStatus = sanoForm.querySelector('output');
+let sanoBusy = false;
+async function sanoSettings(save) {
+  if (sanoBusy) return;
+  if (!['localhost', '127.0.0.1'].includes(location.hostname)) {
+    message(sanoStatus, '请通过本机 localhost 或 127.0.0.1 管理 Sano 设置。');
+    return;
+  }
+  sanoBusy = true;
+  sanoControls.disabled = true;
+  const fields = sanoForm.elements;
+  try {
+    const options = save ? {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({
+      sano_tts_enabled:fields.sano_tts_enabled.value === 'true',
+      sano_tts_speed:fields.sano_tts_speed.valueAsNumber, sano_tts_cpu:fields.sano_tts_cpu.valueAsNumber
+    })} : {cache:'no-store'};
+    const values = await request('/admin/api/asr/tts/config', options);
+    for (const key of ['sano_tts_enabled', 'sano_tts_speed', 'sano_tts_cpu']) fields[key].value = values[key];
+    message(sanoStatus, save ? '已保存，下次合成生效。' : '');
+    sanoControls.disabled = false;
+  } catch (err) {
+    message(sanoStatus, `${save ? '保存' : '读取'}失败。${err.message}`, true);
+    sanoControls.disabled = !save;
+  } finally { sanoBusy = false; }
+}
+sanoForm.onsubmit = event => { event.preventDefault(); sanoSettings(true); };
+async function reload() {
+  refreshing = true;
+  sanoSettings(false);
+  if (['localhost', '127.0.0.1'].includes(location.hostname)) loadListener();
+  else message(listenerState, '监听设置仅可在 K1 本机管理。');
+  message(notice, '正在读取配置…');
+  render();
+  try {
+    const {config} = await request('/admin/api/config', {cache:'no-store'});
+    if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('响应缺少配置对象');
+    for (const m of models) {
+      for (const f of m.fields) {
+        const value = config[f.name] ?? '';
+        if (typeof value !== 'string') throw new Error('ASR 配置格式错误');
+      }
+    }
+    for (const m of models) {
+      for (const f of m.fields) {
+        const value = config[f.name] ?? '';
+        if (!initialized || f.value === m.saved[f.name]) f.value = value;
+        m.saved[f.name] = value;
+      }
+      m.uncertain = false;
+      message(m.root.querySelector('.feedback'), '');
+    }
+    initialized = true;
+    message(notice, models.some(m => Object.keys(changes(m)).length) ? '已刷新服务器配置，未保存的修改已保留。' : '已读取服务器配置。');
+  } catch (err) { message(notice, `读取失败，请重试刷新。${err.message}`, true); }
+  finally { refreshing = false; render(); }
+}
+async function save(m) {
+  const patch = changes(m);
+  const feedback = m.root.querySelector('.feedback');
+  if (m.fields.some(f => !f.reportValidity())) {
+    message(feedback, '请输入 2 至 12 个基本汉字，或留空恢复原语音词表。', true);
+    return;
+  }
+  m.saving = true;
+  message(feedback, ''); render();
+  try {
+    await request('/admin/api/config/patch', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(patch)});
+    Object.assign(m.saved, patch);
+    message(feedback, Object.keys(changes(m)).length ? '已保存提交时的配置，后续修改仍待保存。' : '配置已保存。');
+  } catch (err) {
+    m.uncertain = true;
+    message(feedback, `保存失败，请刷新核对服务器配置。草稿已保留。${err.message}`, true);
+  } finally { m.saving = false; render(); }
+}
+function validateWav(buffer, model) {
+  const view = new DataView(buffer);
+  const tag = pos => String.fromCharCode(...new Uint8Array(buffer, pos, 4));
+  const u32 = pos => view.getUint32(pos, true), u16 = pos => view.getUint16(pos, true);
+  if (buffer.byteLength < 12 || tag(0) !== 'RIFF' || tag(8) !== 'WAVE' || u32(4) + 8 !== buffer.byteLength) throw new Error('请选择完整的 RIFF/WAVE 文件。');
+  let fmt = 0, bytes = -1;
+  for (let pos = 12; pos < buffer.byteLength;) {
+    if (pos + 8 > buffer.byteLength) throw new Error('WAV 块头不完整。');
+    const id = tag(pos), size = u32(pos + 4), start = pos + 8;
+    pos = start + size + size % 2;
+    if (pos > buffer.byteLength) throw new Error('WAV 数据不完整。');
+    if (id === 'fmt ') {
+      if (fmt || size < 16) throw new Error('无效的 WAV 格式块。');
+      fmt = start;
+    }
+    if (id === 'data') {
+      if (model === 'paraformer' && !fmt) throw new Error('Paraformer 要求 WAV 的 fmt 格式块位于 data 音频块之前。');
+      if (bytes !== -1) throw new Error('请选择仅含一个音频数据块的 WAV。');
+      bytes = size;
+    }
+  }
+  if (!fmt || bytes <= 0 || u16(fmt) !== 1 || u16(fmt + 14) !== 16) throw new Error('请选择有音频数据的 16 位整数 PCM WAV。');
+  const channels = u16(fmt + 2), rate = u32(fmt + 4), align = u16(fmt + 12);
+  if (!channels || !rate || align !== channels * 2 || bytes % align || u32(fmt + 8) !== rate * align) throw new Error('WAV 采样参数无效。');
+  if (model === 'paraformer' && (channels !== 1 || rate !== 16000)) throw new Error('Paraformer 需要单声道、16 kHz 的 PCM16 WAV。');
+  if (model === 'audio8' && (channels > 64 || rate > 768000)) throw new Error('Audio8 最多支持 64 声道，采样率上限为 768 kHz。');
+}
+async function recordingWav(blob) {
+  const rate = 16000;
+  // Decoding resamples to the context rate; the mono destination mixes channels.
+  const decoded = await new OfflineContext(1, 1, rate).decodeAudioData(await blob.arrayBuffer());
+  const frames = Math.min(decoded.length, rate * recordSeconds);
+  if (!frames) throw new Error('录音太短，请重新按住录音。');
+  const offline = new OfflineContext(1, frames, rate);
+  const source = offline.createBufferSource();
+  source.buffer = decoded;
+  source.connect(offline.destination);
+  source.start();
+  const samples = (await offline.startRendering()).getChannelData(0);
+  const buffer = new ArrayBuffer(44 + samples.length * 2);
+  const view = new DataView(buffer);
+  const tag = (offset, text) => new Uint8Array(buffer, offset, 4).set(Array.from(text, c => c.charCodeAt(0)));
+  tag(0, 'RIFF'); view.setUint32(4, buffer.byteLength - 8, true); tag(8, 'WAVE');
+  tag(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true); view.setUint32(24, rate, true); view.setUint32(28, rate * 2, true);
+  view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+  tag(36, 'data'); view.setUint32(40, buffer.byteLength - 44, true);
+  for (let i = 0; i < samples.length; i++) {
+    const value = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(44 + i * 2, Math.round(value * (value < 0 ? 32768 : 32767)), true);
+  }
+  return new File([buffer], '录音.wav', {type:'audio/wav'});
+}
+function stopTracks(stream) {
+  stream?.getTracks().forEach(track => track.stop());
+}
+function boardOptions(body, keepalive = false) {
+  return {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body), keepalive};
+}
+async function boardAction(action, id) {
+  const response = await fetch(captureUrl + action, boardOptions({id}, action === 'cancel'));
+  if (!response.ok) await parseReply(response);
+  return response;
+}
+async function endBoard(session, submit, reason) {
+  const {model, result, id} = session;
+  model.testing = true; render();
+  try {
+    if (submit) {
+      message(result, '正在读取服务器录音…');
+      let response;
+      try { response = await boardAction('stop', id); }
+      catch (err) {
+        await boardAction('cancel', id).catch(() => {});
+        throw err;
+      }
+      const file = new File([await response.blob()], '服务器录音.wav', {type:'audio/wav'});
+      await test(model, file);
+    } else {
+      await boardAction('cancel', id);
+      message(result, reason);
+    }
+  } catch (err) { message(result, err.message, true); }
+  finally { model.testing = false; render(); }
+}
+function zipRequest(action, body) {
+  return request('/admin/api/asr/zipformer/' + action, boardOptions(body, action === 'cancel'));
+}
+function clearZip(session) {
+  clearTimeout(session.timer);
+  capture = null;
+  if (session.pointerId != null && zip.record.hasPointerCapture(session.pointerId)) zip.record.releasePointerCapture(session.pointerId);
+  render();
+}
+async function updateZip(session) {
+  if (!session.id || session !== capture || session.cancelling) return;
+  const action = session.end === 'stop' && session.stopSent ? 'poll' : session.end || 'poll';
+  if (action === 'cancel') session.cancelling = true;
+  else if (session.busy) return;
+  session.busy = true;
+  if (action === 'stop') session.stopSent = true;
+  try {
+    const data = await zipRequest(action, {id:session.id});
+    if (action === 'cancel') {
+      clearZip(session);
+      message(zipStatus, '已取消。');
+      return;
+    }
+    if (typeof data.text !== 'string' || typeof data.final !== 'boolean') throw new Error('服务返回的实时识别结果无效。');
+    if (session.cancelling || session !== capture) return;
+    zipText.textContent = data.text;
+    if (data.final) {
+      clearZip(session);
+      message(zipStatus, data.text ? '识别完成。' : '未识别到文字。');
+      return;
+    }
+  } catch (err) {
+    if (session !== capture || (action !== 'cancel' && session.cancelling)) return;
+    let detail = err.message;
+    if (action !== 'cancel') {
+      session.cancelling = true;
+      try { await zipRequest('cancel', {id:session.id}); }
+      catch (cleanup) { detail += `；清理会话失败。${cleanup.message}`; }
+    }
+    clearZip(session);
+    message(zipStatus, detail, true);
+    return;
+  } finally { session.busy = false; }
+  if (session.end === 'cancel' || (session.end === 'stop' && !session.stopSent)) updateZip(session);
+  else session.timer = setTimeout(() => updateZip(session), 180);
+}
+async function startZip(session) {
+  zipText.textContent = '';
+  message(zipStatus, '正在打开 K1 麦克风…');
+  try {
+    const {id} = await zipRequest('start', {device:device.value});
+    if (typeof id !== 'string' || !id.trim()) throw new Error('服务未返回有效的会话 ID。');
+    session.id = id;
+    if (!session.end) message(zipStatus, '正在听…');
+    updateZip(session);
+  } catch (err) { clearZip(session); message(zipStatus, err.message, true); }
+}
+function finishCapture(session, submit, reason = '录音已取消。', error = false) {
+  if (!session || capture !== session) return;
+  if (session.model === zip) {
+    if (session.end === 'cancel' || (session.end && submit)) return;
+    session.end = submit ? 'stop' : 'cancel';
+    if (!submit) zipText.textContent = '';
+    clearTimeout(session.timer);
+    message(zipStatus, submit ? '正在收句…' : '正在取消…');
+    render();
+    updateZip(session);
+    return;
+  }
+  const {model, recorder} = session;
+  if (session.board && !session.id && !error) {
+    if (!submit) session.cancelPending = true;
+    session.releasePending = true;
+    message(session.result, session.cancelPending ? '正在取消 K1 录音…' : '正在等待 K1 返回录音…');
+    return;
+  }
+  capture = null;
+  clearTimeout(session.timer);
+  if (model.record.hasPointerCapture(session.pointerId ?? -1)) model.record.releasePointerCapture(session.pointerId);
+  if (session.board) {
+    if (session.id) endBoard(session, submit, reason);
+    else {
+      message(session.result, reason, error);
+      render();
+    }
+    return;
+  }
+  session.submit = submit && recorder?.state === 'recording';
+  if (session.submit) model.testing = true;
+  if (recorder?.state === 'recording') recorder.stop();
+  stopTracks(session.stream);
+  message(session.result, session.submit ? '正在转换录音…' : reason, error);
+  render();
+}
+async function startCapture(model, input) {
+  if (capture || model.record.disabled) return;
+  const session = {model, ...input};
+  capture = session;
+  render();
+  if (model === zip) return startZip(session);
+  session.result = model.root.querySelector('.result');
+  if (source.value === 'board') {
+    session.board = true;
+    message(session.result, '正在打开 K1 采集设备，请保持按住…');
+    try {
+      const data = await request(captureUrl + 'start', boardOptions({device:device.value}));
+      if (typeof data.id !== 'string' || !data.id.trim()) throw new Error('服务未返回有效的录音会话 ID。');
+      session.id = data.id;
+      if (capture !== session) {
+        await boardAction('cancel', session.id);
+        return;
+      }
+      if (session.releasePending) { finishCapture(session, !session.cancelPending); return; }
+      session.timer = setTimeout(() => finishCapture(session, true), recordSeconds * 1000);
+      message(session.result, '正在使用 K1 录音，松开即识别。');
+    } catch (err) {
+      if (capture === session) {
+        const detail = err.message.includes('capture device unavailable')
+          ? `${device.selectedOptions[0]?.text || device.value} 未能开始录音。设备可能被占用、已断开或不支持当前录音参数，请刷新设备或选择其他输入。`
+          : err.message;
+        finishCapture(session, false, detail, true);
+      }
+      else if (session.id) message(document.querySelector('#device-status'), `取消先前的服务器录音失败。${err.message}`, true);
+    }
+    return;
+  }
+  message(session.result, '正在请求麦克风，请保持按住…');
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({audio:{channelCount:1}});
+    if (capture !== session) { stopTracks(stream); return; }
+    session.stream = stream;
+    const recorder = session.recorder = new MediaRecorder(stream);
+    const parts = [];
+    const failed = () => finishCapture(session, false, '录音中断，请重试或上传 WAV。', true);
+    stream.getAudioTracks().forEach(track => track.addEventListener('ended', failed, {once:true}));
+    recorder.onerror = failed;
+    recorder.ondataavailable = event => { if (event.data.size) parts.push(event.data); };
+    recorder.onstop = async () => {
+      if (capture === session) failed();
+      if (!session.submit) return;
+      try {
+        const file = await recordingWav(new Blob(parts, {type:recorder.mimeType}));
+        await test(model, file);
+      } catch {
+        message(session.result, '无法转换录音，请延长录音后重试或上传 WAV。', true);
+        model.testing = false; render();
+      }
+    };
+    recorder.start();
+    session.timer = setTimeout(() => finishCapture(session, true), recordSeconds * 1000);
+    message(session.result, '正在录音，松开即识别。');
+  } catch (err) {
+    finishCapture(session, false, `无法使用麦克风，请检查权限和设备，或上传 WAV。${err.message}`, true);
+  }
+}
+function setupCapture(m) {
+  const button = m.record = document.createElement('button');
+  button.className = 'record'; button.textContent = '按住录音';
+  const hint = document.createElement('p');
+  hint.className = 'hint'; hint.id = m.root.id + '-record-help';
+  m.hint = hint;
+  button.setAttribute('aria-describedby', hint.id);
+  m.root.querySelector('.run').after(button, hint);
+  bindHold(m);
+}
+function bindHold(m) {
+  const button = m.record;
+  button.oncontextmenu = event => event.preventDefault();
+  button.onpointerdown = event => {
+    if (event.button !== 0 || !event.isPrimary || capture) return;
+    event.preventDefault(); button.focus(); button.setPointerCapture(event.pointerId);
+    startCapture(m, {pointerId:event.pointerId});
+  };
+  button.onpointerup = event => {
+    if (capture?.pointerId === event.pointerId) finishCapture(capture, true, '尚未开始录音，请重新按住。');
+  };
+  button.onpointercancel = button.onlostpointercapture = event => {
+    if (capture?.model === m && capture.pointerId === event.pointerId && !capture.releasePending && !capture.end) finishCapture(capture, false);
+  };
+  button.onkeydown = event => {
+    if (event.key !== ' ' && event.key !== 'Enter') return;
+    event.preventDefault();
+    if (!event.repeat) startCapture(m, {key:event.key});
+  };
+  button.onkeyup = event => {
+    if (capture?.model === m && capture.key === event.key) {
+      event.preventDefault(); finishCapture(capture, true, '尚未开始录音，请重新按住。');
+    }
+  };
+  button.onblur = () => { if (capture?.model === m) finishCapture(capture, false); };
+}
+window.addEventListener('blur', () => finishCapture(capture, false));
+window.addEventListener('pagehide', () => finishCapture(capture, false));
+document.addEventListener('visibilitychange', () => { if (document.hidden) finishCapture(capture, false); });
+document.addEventListener('keydown', event => { if (event.key === 'Escape') finishCapture(capture, false); });
+async function test(m, file = m.file.files[0]) {
+  const result = m.root.querySelector('.result');
+  m.testing = true; render();
+  try {
+    if (file !== m.file.files[0]) {
+      const files = new DataTransfer();
+      files.items.add(file);
+      m.file.files = files.files;
+    }
+    message(result, '正在检查音频…');
+    if (file.size > 8 * 1024 * 1024) throw new Error('请选择不超过 8 MiB 的 WAV。');
+    validateWav(await file.arrayBuffer(), m.root.id);
+    if (Object.keys(changes(m)).length) throw new Error('路径已修改，请先保存。');
+    message(result, `正在识别 ${file.name}…`);
+    const data = await request('/admin/api/asr/test/' + m.root.id, {method:'POST', headers:{'Content-Type':'audio/wav'}, body:file});
+    if (typeof data.text !== 'string') throw new Error('服务未返回识别文本。');
+    message(result, `${file.name}\n${data.text || '未识别到文字。'}`);
+  } catch (err) { message(result, `试识别失败。${err.message}`, true); }
+  finally { m.testing = false; render(); }
+}
+for (const m of models) {
+  const edited = () => { message(m.root.querySelector('.feedback'), ''); render(); };
+  m.fields.forEach(f => f.addEventListener('input', edited));
+  m.root.querySelector('.save').onclick = () => save(m);
+  if (m.file) {
+    setupCapture(m);
+    m.file.addEventListener('change', () => { message(m.root.querySelector('.result'), ''); render(); });
+    m.root.querySelector('.run').onclick = () => test(m);
+  }
+  for (const b of m.root.querySelectorAll('[data-preset]')) b.onclick = () => {
+    const bundle = '../modls/Edge0--Audio8-ASR-0.1B-onnx-runtime/model_bundle/';
+    const f32 = b.dataset.preset === 'f32';
+    const dir = bundle + (f32 ? 'p0_validation/wav/' : 'p1_w8_validation/wav/');
+    m.root.querySelector('[name=asr_audio8_vqf]').value = bundle + (f32 ? 'audio8_p0_f32.vqf' : 'audio8_p1_w8.vqf');
+    m.root.querySelector('[name=asr_audio8_map]').value = dir + 'asr_lm.map';
+    m.root.querySelector('[name=asr_audio8_assets]').value = dir + 'asr_wav.assets';
+    edited();
+  };
+}
+window.addEventListener('beforeunload', event => {
+  if (listenerDirty || (initialized && models.some(m => m.saving || Object.keys(changes(m)).length))) { event.preventDefault(); event.returnValue = ''; }
+});
+bindHold(zip);
+refresh.onclick = reload;
+if (micHint) {
+  source.value = 'board';
+  source.onchange();
+}
+reload();
+</script>
+</body>
+</html>

@@ -166,6 +166,7 @@ typedef struct {
      * Layout: 18 bytes per 32 elements = { f16 scale d; uint8 nibbles qs[16]; }
      * Decode uses Q4_0 weights × Q8_0 activations (integer-domain dot) to halve
      * weight DRAM bandwidth vs Q8_0 (18B vs 34B per 32-element block). */
+    uint8_t *q41_gate, *q41_up, *q41_down;
     uint8_t *q4_gate_weight;  /* [n_layers * (ffn_dim * dim + 31)/32 * 18] */
     uint8_t *q4_up_weight;
     uint8_t *q4_down_weight;

@@ -91,6 +91,7 @@ static void w_free(STModelWeights *w) {
     free(w->q8_lm_weight); free(w->q8_q_weight); free(w->q8_k_weight);
     free(w->q8_v_weight); free(w->q8_o_weight); free(w->q8_gate_weight);
     free(w->q8_up_weight); free(w->q8_down_weight);
+    free(w->q41_gate); free(w->q41_up); free(w->q41_down);
     free(w->q4_lm_weight); free(w->q4_q_weight); free(w->q4_k_weight);
     free(w->q4_v_weight); free(w->q4_o_weight); free(w->q4_gate_weight);
     free(w->q4_up_weight); free(w->q4_down_weight);
@@ -137,7 +138,7 @@ static int w_alloc(STModelWeights *w, const STModelConfig *cfg) {
         C((size_t)nl * ff * dim * 4, w->up_weight);
         C((size_t)nl * dim * ff * 4, w->down_weight);
     }
-    if (wm != 1 && wm != 5 && wm != 6) {   /* Q8 */
+    if (wm != 7 && wm != 1 && wm != 5 && wm != 6) {   /* Q8 */
         C(Q8B((size_t)vc * dim), w->q8_lm_weight);
         C((size_t)nl * Q8B((size_t)dim * q_out), w->q8_q_weight);
         C((size_t)nl * Q8B((size_t)dim * k_out), w->q8_k_weight);
@@ -147,12 +148,19 @@ static int w_alloc(STModelWeights *w, const STModelConfig *cfg) {
         C((size_t)nl * Q8B((size_t)ff * dim), w->q8_up_weight);
         C((size_t)nl * Q8B((size_t)dim * ff), w->q8_down_weight);
     }
-    if (wm == 0 || wm == 1) {   /* q4 */
+    if (wm == 0 || wm == 1 || wm == 7) {   /* Q4_0 attention and LM */
         C(Q4B((size_t)vc * dim), w->q4_lm_weight);
         C((size_t)nl * Q4B((size_t)dim * q_out), w->q4_q_weight);
         C((size_t)nl * Q4B((size_t)dim * k_out), w->q4_k_weight);
         C((size_t)nl * Q4B((size_t)dim * k_out), w->q4_v_weight);
         C((size_t)nl * Q4B((size_t)q_out * dim), w->q4_o_weight);
+    }
+    if (wm == 7) {
+        size_t bytes = (size_t)nl * ff * (dim / 32) * 20;
+        C(bytes, w->q41_gate);
+        C(bytes, w->q41_up);
+        C(bytes, w->q41_down);
+    } else if (wm == 0 || wm == 1) {
         C((size_t)nl * Q4B((size_t)ff * dim), w->q4_gate_weight);
         C((size_t)nl * Q4B((size_t)ff * dim), w->q4_up_weight);
         C((size_t)nl * Q4B((size_t)dim * ff), w->q4_down_weight);
@@ -182,6 +190,7 @@ static size_t vq_bytes(uint32_t qt, uint64_t n) {
     switch (qt) {
     case 0x01: return (size_t)(n * 4);
     case 0x05: return (size_t)(n * 2);
+    case VQF_QT_Q4_1: return (size_t)(n / 32 * 20);
     case 0x02: return (size_t)((n + 31) / 32 * 34);
     default:   return (size_t)((n + 31) / 32 * 18);
     }
@@ -242,6 +251,9 @@ static int collect_text(const STModelWeights *w, const STModelConfig *cfg,
     ADDQ("q4_k", 0x03, w->q4_k_weight, nl * dim, k_out);
     ADDQ("q4_v", 0x03, w->q4_v_weight, nl * dim, k_out);
     ADDQ("q4_o", 0x03, w->q4_o_weight, nl * q_out, dim);
+    ADDQ("q41_gate", VQF_QT_Q4_1, w->q41_gate, nl * ff, dim);
+    ADDQ("q41_up", VQF_QT_Q4_1, w->q41_up, nl * ff, dim);
+    ADDQ("q41_down", VQF_QT_Q4_1, w->q41_down, nl * dim, ff);
     ADDQ("q4_gate", 0x03, w->q4_gate_weight, nl * ff, dim);
     ADDQ("q4_up",   0x03, w->q4_up_weight, nl * ff, dim);
     ADDQ("q4_down", 0x03, w->q4_down_weight, nl * dim, ff);
@@ -366,7 +378,7 @@ static int write_vqf(const char *path, const STModelWeights *w,
     if (!f) return -1;
     VQFHeader h; memset(&h, 0, sizeof(h));
     h.magic = VQF_MAGIC;
-    h.version = (flags & VQF_FLAG_Q4_LANE) ? VQF_VERSION_LANE :
+    h.version = g_wmode == 7 ? VQF_VERSION_Q41 : (flags & VQF_FLAG_Q4_LANE) ? VQF_VERSION_LANE :
                 (cfg->is_moe ? VQF_VERSION_MOE : VQF_VERSION);
     h.n_tensors = (uint32_t)n;
     h.arch.dim = (uint32_t)cfg->dim; h.arch.n_layers = (uint32_t)cfg->n_layers;
@@ -590,12 +602,71 @@ static int write_vqf(const char *path, const STModelWeights *w,
 }
 
 /* ---- 主转换（文本，同引擎 load_quant_weights 序列） ---- */
+static int q41_shape(const STModelConfig *c, const char *name, int rows, int cols) {
+    const STTensorInfo *t = find_tensor(c, name);
+    if (t && t->n_dims == (cols ? 2 : 1) && t->ne[0] == rows && (!cols || t->ne[1] == cols)) return 1;
+    fprintf(stderr, "[conv] missing or incorrectly shaped tensor %s\n", name);
+    return 0;
+}
+
+static int valid_q41_tensors(const STModelConfig *c) {
+    int q = c->n_heads * c->head_dim, k = c->n_kv_heads * c->head_dim;
+    if (qkv_bias_present(c) || c->has_mrope) return 0;
+    for (int i = 0; i < c->n_tensors; ++i) {
+        const STTensorInfo *t = &c->tensors[i];
+        int size = t->dtype == ST_DTYPE_F32 ? 4 : 2;
+        if (t->dtype < 0 || t->n_bytes < 0 || t->n_bytes % size || t->n_bytes / size != t->n_elems) {
+            fprintf(stderr, "[conv] unsupported dtype or byte length for %s\n", t->name);
+            return 0;
+        }
+    }
+    if (!q41_shape(c, "model.embed_tokens.weight", c->vocab_size, c->dim) ||
+        !q41_shape(c, "model.norm.weight", c->dim, 0) ||
+        (!c->tie_word_embeddings && !q41_shape(c, "lm_head.weight", c->vocab_size, c->dim))) return 0;
+    const struct { const char *suffix; int rows, cols; } shapes[] = {
+        {"mlp.gate.weight", c->n_experts, c->dim}, {"input_layernorm.weight", c->dim, 0},
+        {"post_attention_layernorm.weight", c->dim, 0}, {"self_attn.q_proj.weight", q, c->dim},
+        {"self_attn.k_proj.weight", k, c->dim}, {"self_attn.v_proj.weight", k, c->dim},
+        {"self_attn.o_proj.weight", c->dim, q}, {"self_attn.q_norm.weight", c->head_dim, 0},
+        {"self_attn.k_norm.weight", c->head_dim, 0}
+    };
+    for (int l = 0; l < c->n_layers; ++l) {
+        for (size_t i = 0; i < sizeof(shapes)/sizeof(shapes[0]); ++i) {
+            if (!c->has_q_norm && strstr(shapes[i].suffix, "_norm.weight")) continue;
+            char name[160];
+            snprintf(name, sizeof(name), "model.layers.%d.%s", l, shapes[i].suffix);
+            if (!q41_shape(c, name, shapes[i].rows, shapes[i].cols)) return 0;
+        }
+    }
+    return 1;
+}
+
+static int valid_wmode(const STModelConfig *c) {
+    if (g_wmode != 7) return 1;
+    int64_t q = (int64_t)c->n_heads * c->head_dim;
+    if (c->is_qwen3_moe && c->is_moe && !c->has_vision && !c->shared_experts &&
+        c->n_layers > 0 && c->head_dim > 0 && c->n_kv_heads > 0 && c->n_heads > 0 &&
+        c->n_heads % c->n_kv_heads == 0 && q <= INT32_MAX && q % 32 == 0 &&
+        c->dim > 0 && c->dim % 32 == 0 && q >= c->dim && q * c->dim <= INT32_MAX &&
+        c->ffn_dim >= c->dim && c->max_seq_len > 0 &&
+        c->vocab_size > 0 && (int64_t)c->vocab_size * c->dim <= INT32_MAX &&
+        (int64_t)c->n_layers * c->ffn_dim <= INT32_MAX &&
+        (int64_t)c->n_layers * c->dim <= INT32_MAX && c->n_layers * q <= INT32_MAX &&
+        c->moe_ffn > 0 && c->moe_ffn % 32 == 0 && c->n_experts <= 4096 &&
+        c->top_k > 0 && c->top_k <= 64 && c->top_k <= c->n_experts &&
+        (int64_t)c->n_experts * c->moe_ffn == c->ffn_dim &&
+        (int64_t)c->ffn_dim * c->dim <= INT32_MAX && valid_q41_tensors(c)) return 1;
+    fprintf(stderr, "[conv] q4_1 requires aligned Qwen3 MoE expert matrices\n");
+    return 0;
+}
+
 static int run_convert(const char *model_dir, const char *out) {
     STModelConfig cfg; memset(&cfg, 0, sizeof(cfg));
     if (st_parse_config(model_dir, &cfg) != 0) {
         fprintf(stderr, "[conv] config parse failed\n");
         return 1;
     }
+    if (!valid_wmode(&cfg)) { st_config_free(&cfg); return 1; }
     if (cfg.max_seq_len > 8192) cfg.max_seq_len = 8192;
     STModelWeights w; memset(&w, 0, sizeof(w));
     if (w_alloc(&w, &cfg) != 0) {
@@ -769,7 +840,7 @@ static void s_plan(const STModelConfig *cfg, int wm, int vis_ok,
     }
     if (cfg->is_moe)   /* router f32 resident [nl*n_experts, dim] (mirror collect_text) */
         P("moe_router", 0x01, nl * cfg->n_experts, dim);
-    if (wm != 1) {
+    if (wm != 1 && wm != 7) {
         P("q8_q", 0x02, nl * dim, q_out);
         P("q8_k", 0x02, nl * dim, k_out);
         P("q8_v", 0x02, nl * dim, k_out);
@@ -779,14 +850,20 @@ static void s_plan(const STModelConfig *cfg, int wm, int vis_ok,
         P("q8_down", 0x02, nl * dim, ff);
         P("q8_lm",   0x02, vc, dim);
     }
-    if (wm == 0 || wm == 1) {
+    if (wm == 0 || wm == 1 || wm == 7) {
         P("q4_q", 0x03, nl * dim, q_out);
         P("q4_k", 0x03, nl * dim, k_out);
         P("q4_v", 0x03, nl * dim, k_out);
         P("q4_o", 0x03, nl * q_out, dim);
-        P("q4_gate", 0x03, nl * ff, dim);
-        P("q4_up",   0x03, nl * ff, dim);
-        P("q4_down", 0x03, nl * dim, ff);
+        if (wm == 7) {
+            P("q41_gate", VQF_QT_Q4_1, nl * ff, dim);
+            P("q41_up", VQF_QT_Q4_1, nl * ff, dim);
+            P("q41_down", VQF_QT_Q4_1, nl * dim, ff);
+        } else {
+            P("q4_gate", 0x03, nl * ff, dim);
+            P("q4_up",   0x03, nl * ff, dim);
+            P("q4_down", 0x03, nl * dim, ff);
+        }
         P("q4_lm",   0x03, vc, dim);
     }
     if (vis_ok) {
@@ -841,6 +918,7 @@ static void **s_w_field(STModelWeights *w, const char *nm) {
     M("q4_v", q4_v_weight);     M("q4_o", q4_o_weight);
     M("q4_gate", q4_gate_weight); M("q4_up", q4_up_weight);
     M("q4_down", q4_down_weight);
+    M("q41_gate", q41_gate); M("q41_up", q41_up); M("q41_down", q41_down);
     M("x8_q", x8_q_weight);     M("x8_k", x8_k_weight);
     M("x8_v", x8_v_weight);     M("x8_o", x8_o_weight);
     M("x8_gate", x8_gate_weight); M("x8_up", x8_up_weight);
@@ -885,6 +963,7 @@ static int run_convert_stream(const char *model_dir, const char *out) {
         fprintf(stderr, "[conv-stream] config parse failed\n");
         return 1;
     }
+    if (!valid_wmode(&cfg)) { st_config_free(&cfg); return 1; }
     if (cfg.max_seq_len > 8192) cfg.max_seq_len = 8192;
     int wm = g_wmode;
     if (wm == 5) {
@@ -1158,7 +1237,7 @@ static int run_convert_stream(const char *model_dir, const char *out) {
         /* 头部 canonical：file_len=0、sig 全 0、flags 已含 ENC/SIGNED/enc_iv
          * （与引擎 vqf_load 复算口径逐字节一致）。 */
         VQFHeader hc = h;
-        hc.version = (fflags & VQF_FLAG_Q4_LANE) ? VQF_VERSION_LANE :
+        hc.version = wm == 7 ? VQF_VERSION_Q41 : (fflags & VQF_FLAG_Q4_LANE) ? VQF_VERSION_LANE :
                      (cfg.is_moe ? VQF_VERSION_MOE : VQF_VERSION);
         hc.flags = fflags;
         hc.file_len = 0;
@@ -1307,6 +1386,7 @@ int main(int argc, char **argv) {
             const char *m = argv[++i];
             explicit_wmode = 1;
             if (!strcmp(m, "dual")) g_wmode = 0;
+            else if (!strcmp(m, "q4_1")) g_wmode = 7;
             else if (!strcmp(m, "q4")) g_wmode = 1;
             else if (!strcmp(m, "q8")) g_wmode = 2;
             else if (!strcmp(m, "q4i")) g_wmode = 3;
@@ -1315,7 +1395,9 @@ int main(int argc, char **argv) {
             else { fprintf(stderr, "[conv] bad --wmode %s\n", m); return 2; }
         } else if (!strcmp(argv[i], "--help")) {
             printf("vqf_convert --model <dir> --convert-vqf <out.vqf> "
-                   "[--stream] [--wmode dual|q4|q8|q4i|g256]\n"
+                   "[--stream] [--wmode dual|q4|q4_1|q8|q4i|g256]\n"
+                   "  q4_1: mixed Qwen3 MoE only. Experts use ggml Q4_1, attention/LM Q4_0.\n"
+                   "  Q4_0 expert sidecars, expert-window optimizations and EP are unsupported.\n"
                    "  Audio8 ASR ONNX bundles: default F32/BLOB; --asr-w8 enables signed row INT8 + FP32 scales.\n"
                    "  ASR rejects --wmode, VLLM_WMODE, encryption and signing; --stream is implicit.\n"
                    "  env: VLLM_VQF_KEY=<pass>         输出 VQF-Enc 加密文件"
@@ -1323,11 +1405,15 @@ int main(int argc, char **argv) {
                    "       VLLM_VQF_SIGN_PRIV=<64hex>  内嵌 SM2 供应链签名"
                    "（可与加密并用）\n");
             return 0;
+        } else {
+            fprintf(stderr, "[conv] unknown or incomplete option %s\n", argv[i]);
+            return 2;
         }
     }
     const char *envw = getenv("VLLM_WMODE");
-    if (envw && envw[0]) {
-        if (!strcmp(envw, "q4")) g_wmode = 1;
+    if (!explicit_wmode && envw && envw[0]) {
+        if (!strcmp(envw, "q4_1")) g_wmode = 7;
+        else if (!strcmp(envw, "q4")) g_wmode = 1;
         else if (!strcmp(envw, "q8")) g_wmode = 2;
         else if (!strcmp(envw, "q4i")) g_wmode = 3;
         else if (!strcmp(envw, "g256")) g_wmode = 4;

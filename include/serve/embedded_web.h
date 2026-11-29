@@ -4,7 +4,7 @@
 
 #include <stddef.h>
 
-/* embedded admin.html (128088 bytes) */
+/* embedded admin.html (128690 bytes) */
 const char *embedded_admin_html(size_t *len);
 
 /* embedded chat.html (55048 bytes) */
@@ -19,8 +19,14 @@ const char *embedded_kb_html(size_t *len);
 /* embedded laya.html (17157 bytes) */
 const char *embedded_laya_html(size_t *len);
 
-/* embedded yolo.html (31024 bytes) */
+/* embedded yolo.html (35401 bytes) */
 const char *embedded_yolo_html(size_t *len);
+
+/* embedded asr.html (43066 bytes) */
+const char *embedded_asr_html(size_t *len);
+
+/* embedded wevisone.html (20932 bytes) */
+const char *embedded_wevisone_html(size_t *len);
 
 /* embedded cloud.html (14343 bytes) */
 const char *embedded_cloud_html(size_t *len);

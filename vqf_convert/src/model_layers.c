@@ -57,7 +57,7 @@ static int load_layer_tensor(const STModelConfig *cfg, STModelWeights *w,
         fprintf(stderr, "[ST] WARNING: tensor not found for layer %d: %s\n", layer, suffix);
         return -1;
     }
-    return st_load_tensor(cfg, name, base_ptr + layer * elems_per_layer, expected_elems);
+    return st_load_tensor(cfg, name, base_ptr + (size_t)layer * elems_per_layer, expected_elems);
 }
 
 /* ---- qwen3_moe 专家拼接助手（与稠密 ffn 整层缓冲同构）----
@@ -104,6 +104,47 @@ static int load_moe_experts_down(const STModelConfig *cfg, int layer, float *dst
         for (int r = 0; r < dim; r++)
             memcpy(dst + (size_t)r * (ne * mf) + (size_t)e * mf,
                    tmp + (size_t)r * mf, (size_t)mf * sizeof(float));
+    }
+    free(tmp);
+    return 0;
+}
+int f32_to_q4_1(uint8_t *dst, const float *src, int n);
+
+/* Encode each HF expert directly to its row/column band in the layer. */
+static int load_q41_experts(const STModelConfig *cfg, STModelWeights *w, int layer) {
+    const int dim = cfg->dim, mf = cfg->moe_ffn, elems = dim * mf;
+    const size_t expert_bytes = (size_t)elems / 32 * 20;
+    const size_t layer_offset = (size_t)layer * cfg->n_experts * expert_bytes;
+    float *tmp = malloc((size_t)elems * sizeof(float));
+    if (!tmp) return -1;
+    const char *proj[] = {"gate", "up", "down"};
+    uint8_t *base[] = {w->q41_gate, w->q41_up, w->q41_down};
+    for (int e = 0; e < cfg->n_experts; ++e) {
+        for (int p = 0; p < 3; ++p) {
+            char name[256];
+            snprintf(name, sizeof(name), "model.layers.%d.mlp.experts.%d.%s_proj.weight", layer, e, proj[p]);
+            const STTensorInfo *ti = find_tensor(cfg, name);
+            int rows = p == 2 ? dim : mf, cols = p == 2 ? mf : dim;
+            if (!ti || ti->n_dims != 2 || ti->ne[0] != rows || ti->ne[1] != cols ||
+                st_load_tensor(cfg, name, tmp, elems) != 0) {
+                fprintf(stderr, "[ST] invalid Q4_1 expert tensor %s (expected [%d,%d])\n", name, rows, cols);
+                free(tmp); return -1;
+            }
+            uint8_t *dst = base[p] + layer_offset;
+            int rc = 0;
+            if (p == 2) {
+                size_t row_bytes = (size_t)mf / 32 * 20;
+                for (int r = 0; r < dim && !rc; ++r)
+                    rc = f32_to_q4_1(dst + ((size_t)r * cfg->n_experts + e) * row_bytes,
+                                     tmp + (size_t)r * mf, mf);
+            } else {
+                rc = f32_to_q4_1(dst + e * expert_bytes, tmp, elems);
+            }
+            if (rc) {
+                fprintf(stderr, "[ST] unrepresentable Q4_1 block in %s\n", name);
+                free(tmp); return -1;
+            }
+        }
     }
     free(tmp);
     return 0;
@@ -345,6 +386,8 @@ int st_load_layer_weights(const STModelConfig *cfg, STModelWeights *w,
                     return -1;
                 }
             }
+        } else if (w->q41_gate) {
+            if (load_q41_experts(cfg, w, l) != 0) { free(tmp_attn); return -1; }
         } else if (w->q8_gate_weight || w->q4_gate_weight || w->q2_gate_weight) {
             /* Q8_0/Q4_0/Q2_1-only: load into temp F32, quantize, free temp */
             float *tmp_ffn = malloc((size_t)(ff * dim) * sizeof(float));
@@ -444,7 +487,8 @@ int st_load_layer_weights(const STModelConfig *cfg, STModelWeights *w,
     } else {
         fprintf(stderr, "[ST] FFN Q8_0 quantization: %s\n", w->has_q8 ? "enabled" : "NOT available");
     }
-    fprintf(stderr, "[ST] FFN Q4_0 quantization: %s\n", w->has_q4 ? "enabled" : "NOT available");
+    if (w->q41_gate) fprintf(stderr, "[ST] FFN Q4_1 quantization: row-major\n");
+    else fprintf(stderr, "[ST] FFN Q4_0 quantization: %s\n", w->has_q4 ? "enabled" : "NOT available");
     if (w->has_q2)
         fprintf(stderr, "[ST] FFN Q2_1 quantization (q2mix): enabled, %.0f%% weight-DRAM savings\n",
                 100.0 * (1.0 - 16.0 / 18.0));

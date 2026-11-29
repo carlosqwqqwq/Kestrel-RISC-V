@@ -29,6 +29,8 @@ FILES = [
     ("kb", "kb.html"),
     ("laya", "laya.html"),
     ("yolo", "yolo.html"),
+    ("asr", "asr.html"),
+    ("wevisone", "wevisone.html"),
     ("cloud", "cloud.html"),
     ("ask", "ask.html"),
 ]

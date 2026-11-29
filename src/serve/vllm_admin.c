@@ -17,6 +17,9 @@
  * Config persisted by /admin/api/config/save is a plain JSON file that
  * tools/ops/vllm_mgr.py reads to build the engine's command line on start.
  * ================================================================ */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "vllm_server.h"
 #include "vllm_batch.h"      /* vllm_batch_active (continuous batching status) */
 #include "vqf.h"             /* vqf_stream_active (res policy 权重档能力) */
@@ -42,8 +45,10 @@ extern int vqf_stream_state(int *keep, int *nl, int *nseg,
 #include <string.h>
 #include <time.h>
 #include <stdarg.h>
+#include <errno.h>
 
 #include <ctype.h>
+#include <float.h>
 
 #include <unistd.h>
 #include <sys/stat.h>
@@ -131,6 +136,20 @@ static const char *yolo_html_path(void) {
     FILE *f = fopen("./yolo.html", "rb");
     if (f) { fclose(f); return "./yolo.html"; }
     return "/NewVLLM/yolo.html";
+}
+static const char *asr_html_path(void) {
+    const char *e = getenv("VLLM_ASR_HTML");
+    if (e && e[0]) return e;
+    FILE *f = fopen("./asr.html", "rb");
+    if (f) { fclose(f); return "./asr.html"; }
+    return "/NewVLLM/asr.html";
+}
+static const char *wevisone_html_path(void) {
+    const char *e = getenv("VLLM_WEVISONE_HTML");
+    if (e && e[0]) return e;
+    FILE *f = fopen("./wevisone.html", "rb");
+    if (f) { fclose(f); return "./wevisone.html"; }
+    return "/NewVLLM/wevisone.html";
 }
 /* 云端模型（可选）配置页的磁盘候选路径；VLLM_CLOUD_HTML 可覆盖。 */
 static const char *cloud_html_path(void) {
@@ -440,28 +459,35 @@ static void config_mkdirs(char *dir) {
 
 /* Persist a config JSON object to the config file (mkdir -p the dir). */
 static int config_write_file(const char *path, const VJson *obj, char *err, size_t errcap) {
-    char buf[8192];
-    size_t n = vjson_serialize(obj, buf, sizeof(buf));
-    if (n == 0 || n >= sizeof(buf)) {
+    char tmp[4128], dir[4096];
+    if (strlen(path) >= sizeof(dir)) { snprintf(err, errcap, "config path too long"); return -1; }
+    const size_t cap = 256 * 1024;
+    char *data = malloc(cap);
+    size_t n = data ? vjson_serialize(obj, data, cap) : 0;
+    if (!n || n >= cap - 64) {
+        free(data);
         snprintf(err, errcap, "config too large to serialize");
         return -1;
     }
-    /* ensure the directory exists */
-    char dir[1024];
-    snprintf(dir, sizeof(dir), "%s", path);
-    char *slash = strrchr(dir, '/');
-    if (slash) {
-        *slash = '\0';
-        if (dir[0]) config_mkdirs(dir);
+    strcpy(dir, path);
+    size_t end = strlen(dir);
+    while (end && dir[end-1] != '/' && dir[end-1] != '\\') --end;
+    if (end) { dir[end-1] = 0; config_mkdirs(dir); }
+    snprintf(tmp, sizeof(tmp), "%s.XXXXXX", path);
+    int fd = mkstemp(tmp);
+    int ok = fd >= 0 && write(fd, data, n) == (int)n;
+    free(data);
+    if (fd >= 0 && close(fd) != 0) ok = 0;
+#ifdef _WIN32
+    if (ok) ok = MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+#else
+    if (ok) ok = rename(tmp, path) == 0;
+#endif
+    if (!ok) {
+        if (fd >= 0) remove(tmp);
+        snprintf(err, errcap, "cannot persist config");
     }
-    FILE *f = fopen(path, "w");
-    if (!f) {
-        snprintf(err, errcap, "cannot open %s for writing", path);
-        return -1;
-    }
-    fputs(buf, f);
-    fclose(f);
-    return 0;
+    return ok ? 0 : -1;
 }
 
 /* ---------- log tail ---------- */
@@ -548,6 +574,8 @@ static void admin_json_reply_cap(VHttpResponse *resp, VJson *root, size_t cap) {
     resp->body = buf;
     resp->body_len = n;
 }
+
+#include "vllm_admin_asr.h"
 
 static void admin_json_reply(VHttpResponse *resp, VJson *root) {
     admin_json_reply_cap(resp, root, 16384);
@@ -809,29 +837,266 @@ static void handle_admin_device(const VHttpRequest *req, VHttpResponse *resp) {
     admin_json_reply(resp, o);
 }
 
+static pthread_mutex_t config_lock = PTHREAD_MUTEX_INITIALIZER;
+static const char *const sano_keys[] = {"sano_tts_enabled", "sano_tts_speed", "sano_tts_cpu"};
+#define SANO_COUNT (sizeof(sano_keys) / sizeof(*sano_keys))
+static const char *const asr_keys[] = {
+    "asr_paraformer_vqf", "asr_audio8_vqf", "asr_audio8_map", "asr_audio8_assets",
+    "asr_wake_word"
+};
+
+/* The old wake endpoint uses voice JSON names. The service file stores only
+ * the canonical keys below. Both endpoints share the same locked writer. */
+static const struct { const char *key, *legacy; } listen_fields[] = {
+    {"asr_listen_backend", "asr_backend"}, {"asr_zipformer_bridge", "zipformer_bridge"},
+    {"asr_zipformer_encoder", "zipformer_encoder"}, {"asr_zipformer_decoder", "zipformer_decoder"},
+    {"asr_zipformer_joiner", "zipformer_joiner"}, {"asr_zipformer_tokens", "zipformer_tokens"},
+    {"asr_zipformer_threads", "zipformer_threads"}, {"asr_zipformer_endpoint_s", "zipformer_endpoint_s"},
+    {"asr_reply_wavs_json", "reply_wavs"}
+};
+#define LISTEN_COUNT (sizeof(listen_fields) / sizeof(listen_fields[0]))
+
+static int valid_wake_word(const char *word) {
+    size_t bytes = strlen(word);
+    if (!bytes) return 1;
+    if (bytes < 6 || bytes > 36 || bytes % 3) return 0;
+    const unsigned char *p = (const unsigned char *)word;
+    for (size_t i = 0; i < bytes; i += 3) {
+        /* U+4E00..U+9FFF encodes as E4 B8 80 through E9 BF BF. */
+        if (p[i] < 0xe4 || p[i] > 0xe9 || (p[i] == 0xe4 && p[i+1] < 0xb8) ||
+            (p[i+1] & 0xc0) != 0x80 || (p[i+2] & 0xc0) != 0x80) return 0;
+    }
+    return 1;
+}
+
+static int config_has_nul(const char *s, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+        if (!s[i]) return 1;
+        if (s[i] == '\\') {
+            if (len - i >= 6 && !memcmp(s + i + 1, "u0000", 5)) return 1;
+            ++i;
+        }
+    }
+    return 0;
+}
+
+static const char *asr_config_error(const VJson *obj, const VHttpRequest *req) {
+    if (config_has_nul(req->body, req->body_len)) return "NUL in config JSON";
+    for (size_t j = 0; j < obj->u.obj.n; ++j) {
+        const VJsonPair *pair = &obj->u.obj.pairs[j];
+        for (size_t i = 0; i < SANO_COUNT; ++i)
+            if (!strcmp(pair->key, sano_keys[i])) return "use /admin/api/asr/tts/config for Sano settings";
+        for (size_t k = 0; k < LISTEN_COUNT; ++k)
+            if (!strcmp(pair->key, listen_fields[k].key)) return "use /admin/api/asr/listen for listener settings";
+        for (size_t i = 0; i < sizeof(asr_keys) / sizeof(asr_keys[0]); ++i) {
+            if (strcmp(pair->key, asr_keys[i])) continue;
+            if (pair->val->type != VJ_STRING) return "ASR config fields must be strings";
+            if (!strcmp(pair->key, "asr_wake_word") && !valid_wake_word(vjson_str(pair->val)))
+                return "asr_wake_word must be empty or 2-12 basic Chinese characters (U+4E00..U+9FFF)";
+            break;
+        }
+    }
+    return NULL;
+}
+
+static VJson *read_service_config(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return errno == ENOENT ? vjson_new_object() : NULL;
+    size_t cap = 256 * 1024;
+    char *buf = (char *)malloc(cap);
+    VJson *saved = NULL;
+    if (buf) {
+        size_t n = fread(buf, 1, cap - 1, f);
+        if (feof(f) && !ferror(f)) {
+            buf[n] = '\0';
+            saved = vjson_parse(buf);
+        }
+        free(buf);
+    }
+    fclose(f);
+    if (saved && saved->type != VJ_OBJECT) { vjson_free(saved); return NULL; }
+    return saved;
+}
+
+/* This server has no admin login. Restrict listener settings to direct local
+ * clients, including browser Host/Origin checks against DNS rebinding and CSRF. */
+static int wake_local_request(const VHttpRequest *req) {
+    char authority[64], origin[80];
+    const char *host = vhttp_req_header(req, "Host");
+    if (!req->peer_loopback || strlen(host) >= sizeof(authority)) return 0;
+    strcpy(authority, host);
+    snprintf(origin, sizeof(origin), "http://%s", authority);
+    char *port = strchr(authority, ':');
+    if (port) {
+        *port++ = 0;
+        if (!*port || port[strspn(port, "0123456789")]) return 0;
+    }
+    if (strcmp(authority,"127.0.0.1") && strcmp(authority,"localhost")) return 0;
+    const char *from = vhttp_req_header(req, "Origin");
+    return !*from || !strcmp(origin, from);
+}
+
+static const char *wake_settings_error(const VJson *obj) {
+    const char *paths[] = {"zipformer_bridge", "zipformer_encoder", "zipformer_decoder", "zipformer_joiner", "zipformer_tokens"};
+    for (size_t i = 0; i < obj->u.obj.n; ++i) {
+        VJsonPair p = obj->u.obj.pairs[i];
+        const char *s = vjson_str(p.val);
+        if (!strcmp(p.key, "asr_backend")) {
+            if (!s || (strcmp(s,"inherit") && strcmp(s,"zipformer") && strcmp(s,"paraformer") && strcmp(s,"audio8"))) return "invalid asr_backend";
+        } else if (!strcmp(p.key, "zipformer_threads")) {
+            double n = vjson_num(p.val);
+            if (!(n >= 1 && n <= 2147483647) || n != (int)n) return "invalid zipformer_threads";
+        } else if (!strcmp(p.key, "zipformer_endpoint_s")) {
+            double n = vjson_num(p.val);
+            if (!(n > 0 && n <= DBL_MAX)) return "invalid zipformer_endpoint_s";
+        } else if (!strcmp(p.key, "reply_wavs")) {
+            if (p.val->type != VJ_OBJECT) return "reply_wavs must map text to WAV paths";
+            for (size_t j = 0; j < p.val->u.obj.n; ++j) {
+                VJsonPair r = p.val->u.obj.pairs[j];
+                const char *wav = vjson_str(r.val);
+                if (!r.key[strspn(r.key, " \t\r\n")] || !wav || !wav[strspn(wav, " \t\r\n")]) return "empty reply text or WAV path";
+            }
+        } else {
+            size_t j = 0;
+            while (j < sizeof(paths)/sizeof(*paths) && strcmp(p.key, paths[j])) ++j;
+            if (j == sizeof(paths)/sizeof(*paths) || p.val->type != VJ_STRING || !*s) return "unknown field or empty path";
+        }
+    }
+    return NULL;
+}
+
+static const char *listener_import(VJson *out, const VJson *legacy) {
+    const char *err = wake_settings_error(legacy);
+    if (err) return err;
+    for (size_t i = 0; i < LISTEN_COUNT; ++i) {
+        const char *key = listen_fields[i].key;
+        const VJson *v = vjson_obj_get(legacy, listen_fields[i].legacy);
+        if (!v) continue;
+        if (!strcmp(key, "asr_reply_wavs_json")) {
+            char buf[65536];
+            size_t n = vjson_serialize(v, buf, sizeof(buf));
+            if (!n || n >= sizeof(buf)-64) return "reply mapping too large";
+            vjson_obj_set(out, key, vjson_new_string(buf));
+        } else if (!strcmp(key, "asr_listen_backend") && !strcmp(vjson_str(v), "inherit")) {
+            vjson_obj_set(out, key, vjson_new_string(""));
+        } else vjson_obj_set(out, key, vjson_clone(v));
+    }
+    return NULL;
+}
+
+static const char *listener_export(VJson *legacy, const VJson *fields) {
+    for (size_t j = 0; j < fields->u.obj.n; ++j) {
+        VJsonPair p = fields->u.obj.pairs[j];
+        size_t i = 0;
+        while (i < LISTEN_COUNT && strcmp(p.key, listen_fields[i].key)) ++i;
+        if (i == LISTEN_COUNT) return "unknown listener field";
+        if (vjson_obj_get(fields, p.key) != p.val) return "duplicate listener field";
+        const char *s = vjson_str(p.val), *name = listen_fields[i].legacy;
+        VJson *v;
+        if (!strcmp(name, "zipformer_threads") || !strcmp(name, "zipformer_endpoint_s")) {
+            if (p.val->type == VJ_NULL) continue; /* remove an override */
+            v = vjson_clone(p.val);
+        } else if (!s) return "expected a listener string";
+        else if (!*s) continue;
+        else if (!strcmp(name, "reply_wavs")) {
+            if (config_has_nul(s, strlen(s)) || !(v = vjson_parse(s))) return "invalid reply_wavs JSON";
+        } else {
+            if (!strcmp(name, "asr_backend") && !strcmp(s, "inherit")) return "use empty backend to inherit";
+            v = vjson_clone(p.val);
+        }
+        vjson_obj_set(legacy, name, v);
+    }
+    return wake_settings_error(legacy);
+}
+
+static VJson *listener_read(const char *path, const VJson *config) {
+    VJson *fields = vjson_new_object();
+    for (size_t i = 0; i < LISTEN_COUNT; ++i) {
+        const char *key = listen_fields[i].key;
+        const VJson *v = vjson_obj_get(config, key);
+        if (v) vjson_obj_set(fields, key, vjson_clone(v));
+    }
+    if (!fields->u.obj.n) {
+        char sidecar[4128];
+        if (snprintf(sidecar, sizeof(sidecar), "%s.wake-asr.json", path) >= (int)sizeof(sidecar)) { vjson_free(fields); return NULL; }
+        VJson *old = read_service_config(sidecar);
+        if (!old || listener_import(fields, old)) { vjson_free(fields); fields = NULL; }
+        vjson_free(old);
+    }
+    return fields;
+}
+
+static void handle_wake_settings(const VLLMServerCtx *ctx, const VHttpRequest *req, VHttpResponse *resp) {
+    if (!wake_local_request(req)) { json_error(resp,403,"open /admin/asr on localhost or 127.0.0.1"); return; }
+    const int legacy = !strcmp(req->path, "/admin/api/asr/wake");
+    const int save = !strcmp(req->method, "POST");
+    const char *path = admin_config_path(ctx), *err = NULL;
+    char werr[256];
+    VJson *patch = NULL, *converted = vjson_new_object();
+    if (save) {
+        if (!req->body || req->body_len >= 65000 || strcmp(vhttp_req_header(req,"Content-Type"),"application/json") || config_has_nul(req->body, req->body_len))
+            err = "expected application/json under 65000 bytes without NUL";
+        else if (!(patch = vjson_parse(req->body)) || patch->type != VJ_OBJECT) err = "expected JSON object";
+        else err = legacy ? listener_import(converted, patch) : listener_export(converted, patch);
+        if (err) { json_error(resp,400,err); vjson_free(converted); vjson_free(patch); return; }
+    }
+    pthread_mutex_lock(&config_lock);
+    VJson *config = read_service_config(path);
+    VJson *fields = config ? listener_read(path, config) : NULL;
+    if (!fields) err = "cannot read existing listener config";
+    else if (save) {
+        VJson *updates = legacy ? converted : patch;
+        /* An explicit backend (even inherited) marks the sidecar migrated. */
+        VJson *merged = vjson_new_object();
+        for (size_t j = 0; j < config->u.obj.n; ++j) {
+            VJsonPair p = config->u.obj.pairs[j];
+            if (!vjson_obj_get(fields, p.key)) vjson_obj_set(merged, p.key, vjson_clone(p.val));
+        }
+        for (size_t i = 0; i < LISTEN_COUNT; ++i) {
+            const char *key = listen_fields[i].key;
+            const VJson *v = vjson_obj_get(updates, key);
+            if (!v && !legacy) v = vjson_obj_get(fields, key);
+            if (v && v->type != VJ_NULL) vjson_obj_set(merged, key, vjson_clone(v));
+        }
+        if (!vjson_obj_get(merged, "asr_listen_backend")) vjson_obj_set(merged, "asr_listen_backend", vjson_new_string(""));
+        if (config_write_file(path, merged, werr, sizeof(werr))) err = werr;
+        vjson_free(merged);
+    } else if (legacy) err = listener_export(converted, fields);
+    pthread_mutex_unlock(&config_lock);
+    if (err) json_error(resp,500,err);
+    else if (save) { resp->content_type = "application/json"; resp->body = "{\"ok\":true}"; }
+    else if (legacy) { admin_json_reply_cap(resp,converted,256*1024); converted = NULL; }
+    else { admin_json_reply_cap(resp,fields,256*1024); fields = NULL; }
+    vjson_free(fields); vjson_free(config); vjson_free(converted); vjson_free(patch);
+}
+
 static void handle_admin_config(const VLLMServerCtx *ctx, VHttpResponse *resp) {
     VJson *o = vjson_new_object();
     VJson *cfg = build_config_json(ctx);
     /* auto_start 由 supervisor（tools/ops/vllm_mgr.py）消费，引擎运行态无法
      * 感知；从持久化 config.json 回填，否则管理页刷新后按默认 false 显示，
      * 再保存就把用户的「自动启动」静默抹掉。 */
-    {
-        char *buf = (char *)malloc(256 * 1024);
-        if (buf) {
-            size_t n = read_file_bounded(admin_config_path(ctx), buf, 256 * 1024);
-            if (n > 0) {
-                VJson *saved = vjson_parse(buf);
-                if (saved && saved->type == VJ_OBJECT) {
-                    const VJson *as = vjson_obj_get(saved, "auto_start");
-                    if (as && as->type == VJ_BOOL)
-                        vjson_obj_set(cfg, "auto_start",
-                                      vjson_new_bool(as->u.boolean ? 1 : 0));
-                }
-                vjson_free(saved);
-            }
-            free(buf);
+    pthread_mutex_lock(&config_lock);
+    VJson *saved = read_service_config(admin_config_path(ctx));
+    pthread_mutex_unlock(&config_lock);
+    if (saved && saved->u.obj.n) {
+        VJson *model = vjson_new_object();
+        const char *keys[] = {"model_dir", "model_id"};
+        for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
+            const VJson *value = vjson_obj_get(saved, keys[i]);
+            if (value && value->type == VJ_STRING)
+                vjson_obj_set(model, keys[i], vjson_clone(value));
         }
+        vjson_obj_set(o, "saved_model_config", model);
+        const VJson *as = vjson_obj_get(saved, "auto_start");
+        if (as && as->type == VJ_BOOL)
+            vjson_obj_set(cfg, "auto_start", vjson_new_bool(as->u.boolean ? 1 : 0));
     }
+    for (size_t i = 0; i < sizeof(asr_keys) / sizeof(asr_keys[0]); ++i) {
+        const char *path = vjson_str(vjson_obj_get(saved, asr_keys[i]));
+        json_put_str(cfg, asr_keys[i], path ? path : "");
+    }
+    vjson_free(saved);
     vjson_obj_set(o, "config", cfg);
     add_device_info(o, ctx);
     json_put_str(o, "config_path", admin_config_path(ctx));
@@ -872,9 +1137,39 @@ static void handle_admin_config_save(const VLLMServerCtx *ctx,
         }
         return;
     }
+    err = asr_config_error(root, req);
+    if (err) {
+        vjson_free(root);
+        json_error(resp, 400, err);
+        return;
+    }
     const char *path = admin_config_path(ctx);
+    pthread_mutex_lock(&config_lock);
+    VJson *saved = read_service_config(path);
+    if (!saved) {
+        pthread_mutex_unlock(&config_lock);
+        vjson_free(root);
+        json_error(resp, 500, "cannot read existing service config");
+        return;
+    }
+    for (size_t i = 0; i < sizeof(asr_keys) / sizeof(asr_keys[0]); ++i) {
+        const VJson *value = vjson_obj_get(saved, asr_keys[i]);
+        if (value && value->type == VJ_STRING && !vjson_obj_get(root, asr_keys[i]))
+            vjson_obj_set(root, asr_keys[i], vjson_clone(value));
+    }
+    for (size_t i = 0; i < LISTEN_COUNT; ++i) {
+        const char *key = listen_fields[i].key;
+        const VJson *value = vjson_obj_get(saved, key);
+        if (value) vjson_obj_set(root, key, vjson_clone(value));
+    }
+    for (size_t i = 0; i < SANO_COUNT; ++i) {
+        const VJson *value = vjson_obj_get(saved, sano_keys[i]);
+        if (value) vjson_obj_set(root, sano_keys[i], vjson_clone(value));
+    }
+    vjson_free(saved);
     char werr[256];
     int rc = config_write_file(path, root, werr, sizeof(werr));
+    pthread_mutex_unlock(&config_lock);
     vjson_free(root);
     if (rc != 0) {
         resp->status = 500;
@@ -913,18 +1208,20 @@ static void handle_admin_config_patch(const VLLMServerCtx *ctx,
         json_error(resp, 400, "invalid JSON object");
         return;
     }
-    const char *path = admin_config_path(ctx);
-    /* 读现有配置（不存在或不可解析则从空对象起） */
-    VJson *root = NULL;
-    char *buf = (char *)malloc(256 * 1024);
-    if (buf) {
-        size_t n = read_file_bounded(path, buf, 256 * 1024);
-        if (n > 0) root = vjson_parse(buf);
-        free(buf);
+    const char *err = asr_config_error(patch, req);
+    if (err) {
+        vjson_free(patch);
+        json_error(resp, 400, err);
+        return;
     }
-    if (!root || root->type != VJ_OBJECT) {
-        vjson_free(root);
-        root = vjson_new_object();
+    const char *path = admin_config_path(ctx);
+    pthread_mutex_lock(&config_lock);
+    VJson *root = read_service_config(path);
+    if (!root) {
+        pthread_mutex_unlock(&config_lock);
+        vjson_free(patch);
+        json_error(resp, 500, "cannot read existing service config");
+        return;
     }
     int merged = 0;
     for (size_t i = 0; i < patch->u.obj.n; i++) {
@@ -935,6 +1232,7 @@ static void handle_admin_config_patch(const VLLMServerCtx *ctx,
     }
     char werr[256];
     int rc = config_write_file(path, root, werr, sizeof(werr));
+    pthread_mutex_unlock(&config_lock);
     vjson_free(root);
     vjson_free(patch);
     if (rc != 0) { json_error(resp, 500, werr); return; }
@@ -2595,18 +2893,66 @@ static void handle_admin_cloud_test(const VLLMServerCtx *ctx,
     admin_json_reply_cap(resp, o, 1u << 20);
 }
 
+static void handle_admin_camera_frame(VHttpResponse *resp) {
+    const size_t frame_limit = 4u << 20;
+    unsigned char *frame = NULL;
+    size_t len = 0;
+    int status = 0;
+    char type[128];
+    /* The client's wire limit includes headers. Leave room to detect oversized frames. */
+    int rc = vhttp_get_binary("http://127.0.0.1:18081/frame.jpg", 2000,
+                              frame_limit + (16u << 10), &frame, &len,
+                              &status, type, sizeof(type));
+    size_t end = strcspn(type, "; \t");
+    type[end] = '\0';
+    for (size_t i = 0; i < end; i++) type[i] = (char)tolower((unsigned char)type[i]);
+    resp->extra_header = "Cache-Control: no-store\r\n";
+    if (rc || status != 200 || strcmp(type, "image/jpeg") != 0 ||
+        len < 4 || len > frame_limit || frame[0] != 0xff || frame[1] != 0xd8 ||
+        frame[len - 2] != 0xff || frame[len - 1] != 0xd9) {
+        free(frame);
+        json_error(resp, 502, "Camera did not return a complete JPEG frame");
+        return;
+    }
+    resp->status = 200;
+    resp->content_type = "image/jpeg";
+    resp->body = resp->body_owned = (char *)frame;
+    resp->body_len = len;
+}
+
+#include "vllm_admin_capture.h"
+#include "vllm_admin_tts.h"
+
 /* ---------- router (called from vllm_server.c) ---------- */
 
 void vllm_admin_route(VLLMServerCtx *ctx, const VHttpRequest *req,
-                      VHttpResponse *resp) {
-    if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/admin/") == 0) {
+                      VHttpResponse *resp, VHttpConn *conn) {
+    if (!strcmp(req->method, "POST") && (!strcmp(req->path, "/admin/api/asr/test/tts/stream") ||
+                                        !strcmp(req->path, "/admin/api/asr/test/tts/stream/play"))) {
+        tts_worker_response(req, resp, conn, !strcmp(req->path, "/admin/api/asr/test/tts/stream/play"), admin_config_path(ctx), 1);
+    } else if ((!strcmp(req->method, "GET") || !strcmp(req->method, "POST")) && !strcmp(req->path, "/admin/api/asr/tts/config")) {
+        handle_sano_settings(ctx, req, resp);
+    } else if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/admin/") == 0) {
         handle_admin_page(resp);
+    } else if (strcmp(req->method, "GET") == 0 &&
+               strcmp(req->path, "/admin/api/camera/frame.jpg") == 0) {
+        handle_admin_camera_frame(resp);
     } else if (strcmp(req->method, "GET") == 0 &&
                strcmp(req->path, "/admin/api/status") == 0) {
         handle_admin_status(ctx, resp);
     } else if (strcmp(req->method, "GET") == 0 &&
                strcmp(req->path, "/admin/api/config") == 0) {
         handle_admin_config(ctx, resp);
+    } else if ((!strcmp(req->method,"GET") || !strcmp(req->method,"POST")) &&
+               (!strcmp(req->path,"/admin/api/asr/wake") || !strcmp(req->path,"/admin/api/asr/listen"))) {
+        handle_wake_settings(ctx,req,resp);
+    } else if (!strcmp(req->method,"POST") && (!strcmp(req->path,"/admin/api/asr/test/tts") ||
+                                               !strcmp(req->path,"/admin/api/asr/test/tts/play"))) {
+        handle_admin_tts(req, resp, conn, !strcmp(req->path,"/admin/api/asr/test/tts/play"), admin_config_path(ctx));
+    } else if (!strncmp(req->path,"/admin/api/asr/record/",sizeof("/admin/api/asr/record/")-1)) {
+        handle_admin_capture(req,resp,req->path+sizeof("/admin/api/asr/record/")-1,0);
+    } else if (!strncmp(req->path,"/admin/api/asr/zipformer/",sizeof("/admin/api/asr/zipformer/")-1)) {
+        handle_admin_capture(req,resp,req->path+sizeof("/admin/api/asr/zipformer/")-1,1);
     } else if (strcmp(req->method, "GET") == 0 &&
                strcmp(req->path, "/admin/api/device") == 0) {
         handle_admin_device(req, resp);
@@ -2665,6 +3011,19 @@ void vllm_admin_route(VLLMServerCtx *ctx, const VHttpRequest *req,
     } else if (strcmp(req->method, "GET") == 0 &&
                strcmp(req->path, "/admin/yolo") == 0) {
         handle_yolo_page(resp);
+    } else if (strcmp(req->method, "GET") == 0 &&
+               strcmp(req->path, "/admin/asr") == 0) {
+        serve_html_page(resp, embedded_asr_html, asr_html_path(),
+                        "asr.html", "VLLM_ASR_HTML");
+    } else if (strcmp(req->method, "POST") == 0 &&
+               (!strcmp(req->path, "/admin/api/asr/test/paraformer") ||
+                !strcmp(req->path, "/admin/api/asr/test/audio8"))) {
+        if (!asr_test_request(req)) { json_error(resp,403,"ASR requires an authorized test page"); return; }
+        handle_admin_asr_test(ctx, req, resp, !strcmp(req->path, "/admin/api/asr/test/audio8") ? ADMIN_ASR_AUDIO8 : ADMIN_ASR_PARAFORMER);
+    } else if (strcmp(req->method, "GET") == 0 &&
+               strcmp(req->path, "/admin/wevisone") == 0) {
+        serve_html_page(resp, embedded_wevisone_html, wevisone_html_path(),
+                        "wevisone.html", "VLLM_WEVISONE_HTML");
     } else if (strcmp(req->method, "GET") == 0 &&
                strcmp(req->path, "/admin/cloud") == 0) {
         handle_cloud_page(resp);

@@ -48,6 +48,8 @@
 #define VQF_QT_ASR_W8  0x100
 #define VQF_QT_F32     0x01
 #define VQF_QT_Q8_0    0x02
+#define VQF_VERSION_Q41 41
+#define VQF_QT_Q4_1 41  /* row-major d:f16, min:f16, 16 paired nibbles */
 #define VQF_QT_Q4_0    0x03
 #define VQF_QT_Q4_8X8L 0x04
 #define VQF_QT_F16     0x05          /* IEEE 754 半精度（embed） */

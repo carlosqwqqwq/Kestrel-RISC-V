@@ -1,0 +1,2 @@
+# Only needed for Mandarin wake words absent from the configured keywords file.
+pypinyin==0.55.0

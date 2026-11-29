@@ -309,11 +309,15 @@ int st_parse_config(const char *model_dir, STModelConfig *cfg) {
     cfg->kv_lora_rank = 0;
 
     /* ---- MoE (qwen3_moe) ---- */
+    const char *model_type = json_find_key(json, "model_type");
+    cfg->is_qwen3_moe = model_type && strncmp(model_type + strspn(model_type, " \t\r\n"),
+                                               "\"qwen3_moe\"", 11) == 0;
     GET_INT("num_experts", n_experts);
     GET_INT("num_experts_per_tok", top_k);
     GET_INT("moe_intermediate_size", moe_ffn);
     GET_INT("num_shared_experts", shared_experts);
     if (cfg->n_experts > 0 && cfg->moe_ffn > 0 && cfg->top_k > 0) {
+        if ((int64_t)cfg->n_experts * cfg->moe_ffn > INT32_MAX) { free(cfg_data); return -1; }
         cfg->is_moe = 1;
         /* 专家行连续堆叠后每层 gate/up/down 与稠密 ffn 同构：
          * rows(gate/up) = n_experts*moe_ffn，down cols = n_experts*moe_ffn。 */
@@ -542,6 +546,7 @@ int st_parse_config(const char *model_dir, STModelConfig *cfg) {
             ti->name[name_len] = '\0';
 
             /* dtype */
+            ti->dtype = -1;
             const char *dp = strstr(hp, "\"dtype\"");
             if (dp) {
                 dp = strchr(dp + 7, '"');
